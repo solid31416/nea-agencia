@@ -187,6 +187,9 @@ class Settings(BaseSettings):
     # de pruebas en vivo había que cerrarle la puerta a los leads reales.
     tester_wa_ids: str = ""  # CSV; vacía = responde a todos (Constitución V)
     followup_hours: float = 4.0
+    # Agencia (Treviño AI): horario local (AGENT_TIMEZONE) en que puede salir
+    # el seguimiento, «HH:MM-HH:MM». Vacío = a cualquier hora, como siempre.
+    followup_window: str = ""
     # Candado de cierre (app/stall.py): cuándo Nea se despide de una
     # conversación que no va a ningún lado y cuánto calla después. Los
     # valores por defecto son los de siempre; 0 apaga ese disparador.

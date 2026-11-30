@@ -4,14 +4,20 @@ Loop asyncio cada 60 s. Un empujón a las `FOLLOWUP_HOURS` (default 4) si la
 fase lo amerita (hubo conversación, sin resultado, sin handoff). `followup_sent`
 se marca ANTES de enviar: a lo sumo uno, incluso con crash a media operación.
 Ventana cerrada o IA pausada → se omite con log (v1 no maneja plantillas).
+
+Agencia (Treviño AI): con `FOLLOWUP_WINDOW` solo sale dentro de ese horario
+local. Fuera de él no se reclama: queda pendiente hasta que el horario abra, y
+la ventana de 24 h se vuelve a comprobar justo antes de enviar.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.crm import CrmConflict, CrmError
 from app.formato import a_whatsapp
@@ -24,6 +30,26 @@ from app.turn import conversation_lock
 from app.turn import _agent_tz
 
 logger = logging.getLogger("nea.followup")
+
+_HORARIO = re.compile(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)")
+
+
+def en_horario(valor: str, ahora: datetime, tz: ZoneInfo) -> bool:
+    """¿Puede salir un seguimiento ahora? La hora de cierre ya no cuenta.
+
+    Vacío = siempre. Mal escrito = nunca: ante la duda es mejor callar que
+    escribirle a un cliente de madrugada.
+    """
+    limpio = valor.strip()
+    if not limpio:
+        return True
+    m = _HORARIO.fullmatch(limpio)
+    if m is None:
+        return False
+    h1, m1, h2, m2 = (int(x) for x in m.groups())
+    abre, cierra = time(h1, m1), time(h2, m2)
+    # Un horario al revés o vacío también cuenta como mal escrito.
+    return abre < cierra and abre <= ahora.astimezone(tz).time() < cierra
 
 
 class FollowupWorker:
@@ -43,8 +69,14 @@ class FollowupWorker:
     async def tick(self, now: datetime | None = None) -> None:
         if self._ctx.settings.cloud_mode:
             return  # Cloud coordination is opt-in and durable in the CRM, never a second sender.
-        now = now or utcnow()
-        for conv in await self._ctx.store.due_followups(now):
+        horario = self._ctx.settings.followup_window
+        tz = _agent_tz(self._ctx.settings)
+        if not en_horario(horario, now or utcnow(), tz):
+            return  # sin reclamar: siguen pendientes para cuando abra
+        for conv in await self._ctx.store.due_followups(now or utcnow()):
+            # Son hasta 20 y cada uno piensa: el horario pudo cerrar a media lista.
+            if not en_horario(horario, now or utcnow(), tz):
+                return
             # Claim atómico ANTES de enviar: jamás un segundo empujón.
             if not await self._ctx.store.claim_followup(conv.id):
                 continue
