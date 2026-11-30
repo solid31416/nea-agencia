@@ -378,6 +378,91 @@ def con_mover_etapa(schemas: list[dict[str, Any]], etapas: list[str]) -> list[di
     return schemas + [MOVE_STAGE_SCHEMA] if etapas else schemas
 
 
+# Agencia (Treviño AI) — la Biblioteca de ejemplos por giro. Igual que
+# move_stage, no va en TOOL_SCHEMAS: existe solo si el contexto trae
+# `biblioteca` (el CRM la manda con su bandera y la herramienta encendida). El
+# modelo dice el giro; el archivo lo elige el CRM.
+FORMATOS_DE_EJEMPLO = ("imagen", "video")
+OTRO_GIRO = "Otro"
+
+
+def ejemplos_del_contexto(context: dict[str, Any] | None) -> dict[str, list[str]] | None:
+    """`biblioteca` del contexto, limpia; None si no viene o no hay qué mandar."""
+    cruda = (context or {}).get("biblioteca")
+    if not isinstance(cruda, dict):
+        return None
+
+    def textos(clave: str) -> list[str]:
+        valor = cruda.get(clave)
+        if not isinstance(valor, list):
+            return []
+        return [v.strip() for v in valor if isinstance(v, str) and v.strip()]
+
+    giros = textos("giros")
+    formatos = [f for f in FORMATOS_DE_EJEMPLO if f in textos("formatos")]
+    if not giros or not formatos:
+        return None
+    # «General» es lo que el CRM manda cuando no hay ejemplo del giro: aquí es
+    # «Otro», para que el modelo no lo elija teniendo uno del negocio.
+    propios = [g for g in giros if _sin_acentos(g) not in ("general", _sin_acentos(OTRO_GIRO))]
+    if len(propios) < len(giros):
+        propios.append(OTRO_GIRO)
+    return {"giros": propios, "formatos": formatos, "enviados": textos("enviados")}
+
+
+def schema_enviar_ejemplo(ejemplos: dict[str, list[str]]) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "enviar_ejemplo",
+            "description": (
+                "Manda por WhatsApp un ejemplo ilustrativo de cómo se vería el "
+                "chat en un negocio como el del lead. Llámala EN EL MISMO TURNO "
+                "en que contestas: el ejemplo le llega antes que tu texto. "
+                "Máximo uno por turno. Nunca digas que lo mandaste sin que esta "
+                "herramienta te haya respondido ok."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "giro": {
+                        "type": "string",
+                        "enum": ejemplos["giros"],
+                        "description": (
+                            "El tipo de negocio que DIJO el lead"
+                            + (
+                                f"; «{OTRO_GIRO}» si ninguno corresponde"
+                                if OTRO_GIRO in ejemplos["giros"]
+                                else ". Si ninguno corresponde, no la llames"
+                            )
+                        ),
+                    },
+                    "formato": {
+                        "type": "string",
+                        "enum": ejemplos["formatos"],
+                        "description": "video SOLO si el lead lo pide",
+                    },
+                    "reenviar": {
+                        "type": "boolean",
+                        "description": (
+                            "true SOLO si el lead pide otra vez uno que ya se le "
+                            "mandó («no me llegó», «mándamelo de nuevo»)"
+                        ),
+                    },
+                },
+                "required": ["giro", "formato", "reenviar"],
+            },
+        },
+    }
+
+
+def con_ejemplos(
+    schemas: list[dict[str, Any]], ejemplos: dict[str, list[str]] | None
+) -> list[dict[str, Any]]:
+    """El catálogo del turno más `enviar_ejemplo` si hay qué mandar."""
+    return schemas + [schema_enviar_ejemplo(ejemplos)] if ejemplos else schemas
+
+
 # Recordatorios de la cita: SOLO los manda la agenda v2 de Vocero Cloud. El
 # CRM raíz no tiene recordatorios, y con este campo obligatorio en su
 # book_session el modelo, para llenarlo, le preguntaba al lead «¿te mando un
@@ -413,6 +498,7 @@ CLAVE_DE_HERRAMIENTA = {
     "reschedule_session": "reprogramar",
     "route_out": "salida",
     "handoff": "escalar",
+    "enviar_ejemplo": "biblioteca",
 }
 
 
@@ -607,8 +693,13 @@ class ToolRuntime:
         etapas: list[str] | None = None,
         profesionales: list[dict[str, str]] | None = None,
         fuentes: list[dict[str, str]] | None = None,
+        ejemplos: dict[str, list[str]] | None = None,
     ) -> None:
         self._ctx = ctx
+        # Agencia — qué ejemplos puede mandar (`biblioteca` del contexto) y si
+        # en este turno ya salió uno (o pudo haber salido).
+        self.ejemplos = ejemplos
+        self.ejemplo_usado = False
         # vocerocrm-cloud 243 — dónde puede buscar (`sources` del contexto).
         self.fuentes: list[dict[str, str]] = list(fuentes or [])
         self.consultas_fuente = 0
@@ -662,6 +753,8 @@ class ToolRuntime:
                 return await self._route_out()
             if name == "handoff":
                 return self._handoff(args)
+            if name == "enviar_ejemplo" and self.ejemplos:
+                return await self._enviar_ejemplo(args)
             if name == "consultar_fuente" and self.fuentes:
                 return await self._consultar_fuente(args)
             logger.warning("tools: herramienta desconocida %r", name)
@@ -697,6 +790,49 @@ class ToolRuntime:
         movida = ((data or {}).get("lead") or {}).get("stageName") or etapa
         self.etapa_movida = movida
         return {"ok": True, "etapa": movida, "nota": "hecho; no se lo anuncies al lead"}
+
+    async def _enviar_ejemplo(self, args: dict[str, Any]) -> dict[str, Any]:
+        ejemplos = self.ejemplos or {"giros": [], "formatos": []}
+        # Se comprueba aquí también: un perfil que la apagó no la usa aunque
+        # el modelo la pida de memoria.
+        if not self._profile.permite("biblioteca"):
+            return {"ok": False, "error": "herramienta_apagada"}
+        giro = str(args.get("giro") or "").strip()
+        formato = str(args.get("formato") or "imagen").strip()
+        if giro not in ejemplos["giros"]:
+            return {"ok": False, "error": "giro_desconocido", "giros": ejemplos["giros"]}
+        if formato not in ejemplos["formatos"]:
+            return {"ok": False, "error": "sin_ejemplo", "formatos": ejemplos["formatos"]}
+        if self.ejemplo_usado:
+            return {"ok": False, "error": "limite", "detalle": "máximo un ejemplo por turno"}
+        try:
+            data = await self._ctx.crm.enviar_ejemplo(
+                self._crm_conv_id, giro, formato, args.get("reenviar") is True
+            )
+        except CrmConflict as exc:
+            # El CRM manda la regla (ventana, ya enviado, tope del día) y no
+            # salió nada: con su mensaje el modelo sigue.
+            error = exc.payload.get("error")
+            detalle = error.get("message") if isinstance(error, dict) else None
+            return {"ok": False, "error": exc.code, "detalle": detalle or "no se mandó"}
+        except CrmError:
+            # Sin respuesta no se sabe si salió: en este turno no se reintenta.
+            self.ejemplo_usado = True
+            raise
+        self.ejemplo_usado = True
+        return {
+            "ok": True,
+            "enviado": str((data or {}).get("titulo") or "ejemplo"),
+            "nota": (
+                "ya se le mandó; acompáñalo con tu texto. Es un ejemplo "
+                "ilustrativo, no el chat de un cliente real"
+                + (
+                    ". Salió el general, no uno de su giro: no digas que es de su negocio"
+                    if (data or {}).get("general") is True
+                    else ""
+                )
+            ),
+        }
 
     async def _propose_slots(self, args: dict[str, Any]) -> dict[str, Any]:
         fecha = _fecha_pedida(args.get("fecha"))

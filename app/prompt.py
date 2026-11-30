@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import json
 from app.profile import BusinessProfile
 from app.state import Conversation, OfferedSlot
-from app.tools import etapas_siguientes, fuentes_del_contexto
+from app.tools import ejemplos_del_contexto, etapas_siguientes, fuentes_del_contexto
 
 DEFAULT_TZ = ZoneInfo("America/Mexico_City")
 
@@ -320,6 +320,27 @@ def _lineas_fuentes(context: dict | None) -> list[str]:
     ]
 
 
+def _lineas_ejemplos(context: dict | None) -> list[str]:
+    """Agencia (Treviño AI) — cuándo mandar un ejemplo de la Biblioteca."""
+    ejemplos = ejemplos_del_contexto(context)
+    if not ejemplos:
+        return []
+    ya = ", ".join(f"«{t}»" for t in ejemplos["enviados"])
+    return [
+        "- EJEMPLOS: con enviar_ejemplo le mandas cómo se vería el chat en un "
+        "negocio como el suyo. "
+        + (
+            f"Ya le mandaste {ya}: no mandes otro salvo que lo pida."
+            if ya
+            else "Mándale UNA imagen cuando ya sabes su giro y le explicas cómo "
+            "le ayudarías, o si pide verlo. Si no sabes su giro, primero "
+            "pregúntaselo."
+        )
+        + " Son ilustrativos: nunca digas que son de un cliente real. Si no se "
+        "pudo mandar, no digas que lo mandaste ni lo prometas."
+    ]
+
+
 def _lineas_profesionales(context: dict | None) -> list[str]:
     """vocero-cloud 233 — un número, varios profesionales.
 
@@ -521,6 +542,8 @@ def build_system_prompt(
             )
 
     lines.extend(_lineas_fuentes(context))
+    if profile.permite("biblioteca"):
+        lines.extend(_lineas_ejemplos(context))
 
     contact = (context or {}).get("contact") or {}
     lead = (context or {}).get("lead") or {}

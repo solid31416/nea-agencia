@@ -49,8 +49,10 @@ from app.tools import (
     con_mover_etapa,
     etapas_siguientes,
     profesionales_del_contexto,
+    ejemplos_del_contexto,
     fuentes_del_contexto,
     con_consultar_fuente,
+    con_ejemplos,
     solo_encendidas,
     tool_schemas,
 )
@@ -565,6 +567,7 @@ async def _responder(
         etapas=etapas_siguientes(context),
         profesionales=profesionales_del_contexto(context),
         fuentes=fuentes_del_contexto(context),
+        ejemplos=ejemplos_del_contexto(context),
     )
     try:
         final_text = await _tool_loop(ctx, messages, runtime)
@@ -994,13 +997,16 @@ async def _tool_loop(
             messages,
             tools=con_consultar_fuente(
                 solo_encendidas(
-                    con_mover_etapa(
-                        tool_schemas(
-                            ctx.agenda_enabled,
-                            bool(getattr(ctx.crm, "supports_agenda_v2", False)),
-                            bool(getattr(ctx.crm, "supports_coordination", False)),
+                    con_ejemplos(
+                        con_mover_etapa(
+                            tool_schemas(
+                                ctx.agenda_enabled,
+                                bool(getattr(ctx.crm, "supports_agenda_v2", False)),
+                                bool(getattr(ctx.crm, "supports_coordination", False)),
+                            ),
+                            getattr(runtime, "etapas", []),
                         ),
-                        getattr(runtime, "etapas", []),
+                        getattr(runtime, "ejemplos", None),
                     ),
                     getattr(runtime, "_profile", None),
                 ),

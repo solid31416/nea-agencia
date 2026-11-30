@@ -287,6 +287,33 @@ class CrmClient:
         data: dict[str, Any] = resp.json()
         return data
 
+    async def enviar_ejemplo(
+        self, conversation_id: str, giro: str, formato: str, reenviar: bool
+    ) -> dict[str, Any]:
+        """Agencia (Treviño AI) — manda el ejemplo de un giro
+        (`POST /api/bot/biblioteca`); el archivo lo elige el CRM. Su rechazo
+        (404, 409, 422) sube como `CrmConflict`: el mensaje dice qué pasó.
+        """
+        resp = await self._request(
+            "POST",
+            "/api/bot/biblioteca",
+            json={
+                "conversationId": conversation_id,
+                "giro": giro,
+                "formato": formato,
+                "reenviar": reenviar,
+            },
+            # El CRM sube el archivo a Meta antes de contestar, y un video
+            # puede pesar 16 MB: con el tiempo de siempre no alcanza.
+            timeout=90.0,
+        )
+        if resp.status_code in (404, 409, 422):
+            raise CrmConflict(_conflict_code(resp), _payload(resp))
+        if resp.status_code != 200:
+            raise CrmError(f"biblioteca devolvió {resp.status_code}")
+        data: dict[str, Any] = resp.json()
+        return data
+
     async def post_handoff(self, conversation_id: str, reason: str | None = None) -> None:
         resp = await self._request(
             "POST",

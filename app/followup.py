@@ -179,7 +179,9 @@ class FollowupWorker:
 
         system = build_system_prompt(
             profile=await resolve_profile(ctx),
-            context=context,
+            # Agencia: el empujón se piensa sin herramientas. Con los ejemplos a
+            # la vista, podría decir que mandó uno sin haberlo mandado.
+            context={k: v for k, v in (context or {}).items() if k != "biblioteca"},
             conv=conv,
             offered=[],
             tz=zona_del_negocio(context, _agent_tz(ctx.settings)),
