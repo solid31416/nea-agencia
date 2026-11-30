@@ -80,6 +80,9 @@ RUTAS_POR_PREFIJO = {
 
 class BrainsCrmClient(CrmClient):
     media_path = "/api/brains/media/"
+    # `/api/brains` reserva con quien ofreció el horario: no recibe `agendaId`.
+    supports_booking_agenda = False
+
     def __init__(
         self,
         base_url: str,

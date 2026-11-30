@@ -347,11 +347,13 @@ def _lineas_profesionales(context: dict | None) -> list[str]:
         "- Antes de ofrecer horarios averigua con quién o para qué es la cita, "
         "con lo que atiende cada uno. Si ya lo dijo, llama propose_slots con "
         "profesional. Si le da igual, llama propose_slots sin profesional: cada "
-        "horario dice con quién es. Si no queda claro a cuál le toca, pregúntale; "
+        "horario dice con quién es y, en `tambien_libres`, quién más puede. Si no queda claro a cuál le toca, pregúntale; "
         "NUNCA elijas por él a alguien que no atiende lo que pidió.",
         "- Al ofrecer y al confirmar di SIEMPRE con quién es el horario, tal "
-        "cual viene en su etiqueta. Si después pide a otro profesional, consulta "
-        "de nuevo con ese profesional: los horarios de uno no sirven para otro.",
+        "cual viene en su etiqueta, o con quien el lead eligió de "
+        "`tambien_libres` de ESA hora. Si después pide a otro profesional que no "
+        "viene ahí, consulta de nuevo con ese profesional: los horarios de uno "
+        "no sirven para otro. Al reservar o mover, manda siempre `profesional`.",
     ]
 
 

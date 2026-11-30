@@ -344,7 +344,10 @@ class CrmClient:
     ) -> dict[str, Any]:
         """Huecos + `query`: hasta dónde llega lo consultado.
 
-        `agenda_id` no viaja: el CRM raíz tiene una sola agenda.
+        `agenda_id` (barbería): solo los de UN profesional de
+        `booking.agendas`. Antes no viajaba y el CRM contestaba la consulta de
+        todos, que pone un solo profesional por hora: al que pidió el lead se
+        le daba por ocupado. Un CRM que no lo conoce lo ignora.
 
         `query` es None contra un CRM que todavía no la manda; quien consume
         tiene que tratar entonces la lista como parcial. `date` lo ignora un
@@ -358,6 +361,8 @@ class CrmClient:
             params["days"] = days
         if date:
             params["date"] = date
+        if agenda_id:
+            params["agendaId"] = agenda_id
         resp = await self._request("GET", "/api/bot/availability", params=params)
         _404_de_agenda(resp, "availability")
         if resp.status_code != 200:
@@ -398,14 +403,17 @@ class CrmClient:
         resultado = await self.sondear_agenda()
         return True if resultado is None else resultado
 
+    # Barbería: `/api/bot/bookings` acepta con quién es la cita (`agendaId`) y
+    # comprueba en la agenda de ESE profesional que la hora siga libre.
+    supports_booking_agenda = True
+
     async def create_booking(
-        self, conversation_id: str, start_utc: str
+        self, conversation_id: str, start_utc: str, agenda_id: str | None = None
     ) -> dict[str, Any]:
-        resp = await self._request(
-            "POST",
-            "/api/bot/bookings",
-            json={"conversationId": conversation_id, "startUtc": start_utc},
-        )
+        body = {"conversationId": conversation_id, "startUtc": start_utc}
+        if agenda_id:
+            body["agendaId"] = agenda_id
+        resp = await self._request("POST", "/api/bot/bookings", json=body)
         if resp.status_code == 409:
             raise _booking_conflict(resp)
         _404_de_agenda(resp, "bookings")
@@ -416,18 +424,17 @@ class CrmClient:
         return data
 
     async def reschedule_booking(
-        self, conversation_id: str, start_utc: str
+        self, conversation_id: str, start_utc: str, agenda_id: str | None = None
     ) -> dict[str, Any]:
         """Mueve la PRÓXIMA cita activa del lead a otro horario ofrecido.
 
         Antes esto no existía y el agente tenía que hacer handoff: la IA se
         pausaba y el lead quedaba sin nadie del otro lado.
         """
-        resp = await self._request(
-            "PATCH",
-            "/api/bot/bookings",
-            json={"conversationId": conversation_id, "startUtc": start_utc},
-        )
+        body = {"conversationId": conversation_id, "startUtc": start_utc}
+        if agenda_id:
+            body["agendaId"] = agenda_id
+        resp = await self._request("PATCH", "/api/bot/bookings", json=body)
         if resp.status_code == 409:
             raise _booking_conflict(resp)
         if resp.status_code == 404:

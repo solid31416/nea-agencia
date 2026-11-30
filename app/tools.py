@@ -97,8 +97,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "description": (
                             "Opcional, solo si el negocio tiene PROFESIONALES "
                             "en el contexto: el nombre de con quién quiere el "
-                            "lead. Sin él te doy los horarios de todos, cada "
-                            "uno dice con quién es."
+                            "lead. Sin él, cada hora puede salir con UNO solo, "
+                            "el de su etiqueta; si trae `tambien_libres`, esos "
+                            "también pueden a esa hora. Que alguien no salga "
+                            "no significa que esté ocupado."
                         ),
                     },
                     "fecha": {
@@ -141,6 +143,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "en vez de reservar."
                         ),
                     },
+                    "profesional": {
+                        "type": "string",
+                        "description": (
+                            "Solo si el negocio tiene varios PROFESIONALES en "
+                            "el contexto: con quién aceptó el lead la cita. Si "
+                            "le da igual, el que dice la etiqueta del horario."
+                        ),
+                    },
                 },
                 "required": ["start_utc", "dia_confirmado"],
             },
@@ -165,6 +175,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "dia_confirmado": {
                         "type": "string",
                         "description": "Lo que el lead escribió para aceptar ESE día",
+                    },
+                    "profesional": {
+                        "type": "string",
+                        "description": (
+                            "Solo si el negocio tiene varios PROFESIONALES en "
+                            "el contexto: con quién aceptó el lead la cita. Si "
+                            "le da igual, el que dice la etiqueta del horario."
+                        ),
                     },
                 },
                 "required": ["start_utc", "dia_confirmado"],
@@ -589,8 +607,75 @@ def _zona_del_negocio(ctx: AppContext) -> ZoneInfo:
         return ZoneInfo("America/Mexico_City")
 
 
-def _slots_for_llm(slots: list[OfferedSlot]) -> list[dict[str, str]]:
-    return [{"start_utc": _iso_z(s.start_utc), "label": s.label} for s in slots]
+def _slots_for_llm(
+    slots: list[OfferedSlot], crudos: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """Los horarios para el modelo; con `crudos`, también quién más puede.
+
+    Va aparte de la etiqueta porque esa se le repite al lead al confirmar.
+    """
+    otros = _tambien_libres(crudos or [])
+    out: list[dict[str, Any]] = []
+    for s in slots:
+        item: dict[str, Any] = {"start_utc": _iso_z(s.start_utc), "label": s.label}
+        if nombres := otros.get(int(s.start_utc.timestamp())):
+            item["tambien_libres"] = nombres
+        out.append(item)
+    return out
+
+
+def _tambien_libres(crudos: list[dict[str, Any]]) -> dict[int, list[str]]:
+    """`otrasAgendas` del CRM: quién más está libre a cada hora (por epoch)."""
+    out: dict[int, list[str]] = {}
+    for raw in crudos:
+        start = _parse_utc(str(raw.get("startUtc") or ""))
+        otras = raw.get("otrasAgendas")
+        if start is None or not isinstance(otras, list):
+            continue
+        nombres = [
+            a["name"].strip()
+            for a in otras
+            if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"].strip()
+        ]
+        if nombres:
+            out[int(start.timestamp())] = nombres
+    return out
+
+
+def _nota_de_libres(slots: list[dict[str, Any]]) -> dict[str, str]:
+    if not any("tambien_libres" in s for s in slots):
+        return {}
+    return {
+        "con_quien": (
+            "en cada horario está libre quien dice la etiqueta Y los de "
+            "`tambien_libres`. Si el lead quiere a uno de ellos, SÍ tiene lugar a "
+            "esa hora: no hace falta volver a consultar. Al reservar manda en "
+            "`profesional` a quien aceptó."
+        )
+    }
+
+
+def _etiqueta_real(
+    label: str, del_crm: Any, profesionales: list[dict[str, str]]
+) -> str:
+    """La etiqueta del horario, con quien el CRM dice que QUEDÓ la cita.
+
+    El horario pudo ofrecerse con otro. Lo que se le confirma al lead sale de
+    la respuesta del CRM y no de lo que pidió el modelo: si un CRM que no
+    conoce `agendaId` la apartó con otra persona, se dice esa.
+    """
+
+    def con(texto: str) -> str | None:
+        return next(
+            (p["name"] for p in profesionales if texto.endswith(f" con {p['name']}")), None
+        )
+
+    real = con(str(del_crm or ""))
+    if real is None:
+        return label
+    ofrecido = con(label)
+    base = label[: -len(f" con {ofrecido}")] if ofrecido else label
+    return f"{base} con {real}"
 
 
 class ToolRuntime:
@@ -753,9 +838,11 @@ class ToolRuntime:
             }
         await self._ctx.store.replace_offered_slots(self._conv.id, slots)
         self.proposed = True
+        para_llm = _slots_for_llm(slots, consulta["slots"])
         resultado = {
             "ok": True,
-            "slots": _slots_for_llm(slots),
+            "slots": para_llm,
+            **_nota_de_libres(para_llm),
             "dias_con_agenda": sorted(
                 {s.label.rsplit(",", 1)[0].strip() for s in slots}
             ),
@@ -787,6 +874,7 @@ class ToolRuntime:
             horas = [s.label.rsplit(",", 1)[-1].strip() for s in slots]
             await self._ctx.store.replace_offered_slots(self._conv.id, slots)
             self.proposed = True
+            para_llm = _slots_for_llm(slots, raw)
             return {
                 "ok": True,
                 "fecha": fecha,
@@ -795,7 +883,8 @@ class ToolRuntime:
                 # contestó "a las 11 no tengo espacio". Leer "11:00" en una
                 # lista de horas no se presta a esa confusión.
                 "horas_libres": horas,
-                "slots": _slots_for_llm(slots),
+                "slots": para_llm,
+                **_nota_de_libres(para_llm),
                 "instrucciones": (
                     f"horas libres del {fecha} (hora del negocio): "
                     f"{', '.join(horas)}. Si la hora que pidió ESTÁ en esa "
@@ -942,6 +1031,44 @@ class ToolRuntime:
         )
         return chosen, None
 
+    def _con_quien(
+        self, args: dict[str, Any], chosen: OfferedSlot
+    ) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
+        """Con quién queda la cita, o el error listo para devolverle al LLM.
+
+        Con varios profesionales es obligatorio decirlo: sin él, el CRM la
+        apartaría con el de la etiqueta aunque el lead hubiera elegido a otro.
+        """
+        if len(self.profesionales) < 2 or not getattr(
+            self._ctx.crm, "supports_booking_agenda", False
+        ):
+            return None, None
+        profesional = resolver_profesional(args.get("profesional"), self.profesionales)
+        if profesional is not None:
+            return profesional, None
+        return None, {
+            "ok": False,
+            "error": "falta_profesional",
+            "detalle": (
+                "la cita NO se guardó: vuelve a llamar con `profesional` = con "
+                "quién aceptó el lead. Si le da igual, el de la etiqueta "
+                f"({chosen.label}). Si no sabes con quién, pregúntale"
+            ),
+            "profesionales": [
+                {"id": p["id"], "nombre": p["name"]} for p in self.profesionales
+            ],
+        }
+
+    @staticmethod
+    def _detalle_ocupado(profesional: dict[str, str] | None) -> str:
+        if profesional is None:
+            return "ese horario se acaba de ocupar; discúlpate breve y ofrece estas alternativas"
+        return (
+            f"{profesional['name']} no está libre a esa hora y NO se guardó nada; "
+            "díselo breve y ofrece estas alternativas, que son con esa misma "
+            "persona. Si no hay ninguna, vuelve a llamar propose_slots"
+        )
+
     def _sin_agenda(self) -> dict[str, Any]:
         """Este CRM no tiene agenda: dejar de prometer citas, no reintentar.
 
@@ -1008,6 +1135,10 @@ class ToolRuntime:
         chosen, error = await self._resolve_offered(args, "book_session")
         if error is not None or chosen is None:
             return error or {"ok": False, "error": "slot_no_ofrecido"}
+        profesional, error = self._con_quien(args, chosen)
+        if error is not None:
+            return error
+        agenda = {"agenda_id": profesional["id"]} if profesional else {}
         try:
             consent = args.get("recordatorios_aceptados") is True
             if getattr(self._ctx.crm, "supports_agenda_v2", False):
@@ -1016,7 +1147,7 @@ class ToolRuntime:
                 )
             else:
                 result = await self._ctx.crm.create_booking(
-                    self._crm_conv_id, _iso_z(chosen.start_utc)
+                    self._crm_conv_id, _iso_z(chosen.start_utc), **agenda
                 )
         except SlotTaken as exc:
             # El slot se ocupó entre oferta y elección: alternativas frescas.
@@ -1025,7 +1156,7 @@ class ToolRuntime:
             return {
                 "ok": False,
                 "error": "slot_taken",
-                "detalle": "ese horario se acaba de ocupar; discúlpate breve y ofrece estas alternativas",
+                "detalle": self._detalle_ocupado(profesional),
                 "slots": _slots_for_llm(fresh),
             }
         except SlotNotOffered as exc:
@@ -1035,8 +1166,9 @@ class ToolRuntime:
         await self._ctx.store.clear_offered_slots(self._conv.id)
         self.booked = True
         meeting_url, link_pending = _meeting(result)
+        label = _etiqueta_real(chosen.label, result.get("label"), self.profesionales)
         self.booking_confirmation = {
-            "label": chosen.label or result.get("label"),
+            "label": label or result.get("label"),
             "meeting_url": meeting_url,
             "link_pending": link_pending,
             "reminder_consent": bool(result.get("reminderConsent", False)),
@@ -1051,7 +1183,7 @@ class ToolRuntime:
             "ok": True,
             # La etiqueta del slot ofrecido trae el día en palabras; la del
             # CRM es la corta. Se repite ESTA para que el lead lea el día.
-            "label": chosen.label or result.get("label"),
+            "label": label or result.get("label"),
             "meeting_url": meeting_url,
             "enlace_pendiente": link_pending,
             "recordatorios_activados": bool(result.get("reminderConsent", False)),
@@ -1092,20 +1224,26 @@ class ToolRuntime:
         chosen, error = await self._resolve_offered(args, "reschedule_session")
         if error is not None or chosen is None:
             return error or {"ok": False, "error": "slot_no_ofrecido"}
+        profesional, error = self._con_quien(args, chosen)
+        if error is not None:
+            return error
+        agenda = {"agenda_id": profesional["id"]} if profesional else {}
         try:
             if getattr(self._ctx.crm, "supports_agenda_v2", False):
                 if not args.get("selection_token"):
                     return {"ok": False, "error": "selection_required", "detalle": "consulta list_bookings y pide elegir la cita antes de mover"}
                 result = await self._ctx.crm.reschedule_booking(self._crm_conv_id, _iso_z(chosen.start_utc), selection_token=str(args["selection_token"]))
             else:
-                result = await self._ctx.crm.reschedule_booking(self._crm_conv_id, _iso_z(chosen.start_utc))
+                result = await self._ctx.crm.reschedule_booking(
+                    self._crm_conv_id, _iso_z(chosen.start_utc), **agenda
+                )
         except SlotTaken as exc:
             fresh = _slots_from_payload(self._conv.id, exc.slots)
             await self._ctx.store.replace_offered_slots(self._conv.id, fresh)
             return {
                 "ok": False,
                 "error": "slot_taken",
-                "detalle": "ese horario se acaba de ocupar; discúlpate breve y ofrece estas alternativas",
+                "detalle": self._detalle_ocupado(profesional),
                 "slots": _slots_for_llm(fresh),
             }
         except SlotNotOffered as exc:
@@ -1124,7 +1262,8 @@ class ToolRuntime:
         self.booked = True
         return {
             "ok": True,
-            "label": chosen.label or result.get("label"),
+            "label": _etiqueta_real(chosen.label, result.get("label"), self.profesionales)
+            or result.get("label"),
             "meeting_url": _meeting(result)[0],
             "enlace_pendiente": _meeting(result)[1],
             "instrucciones": (
