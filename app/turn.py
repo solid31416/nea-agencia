@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from app import media
 from app.agenda import agenda_vigente
+from app.citas import cita_equivocada, citas_del_contexto, texto_de_citas
 from app.config import canonical_identity
 from app.cierres import todo_es_cierre
 from app.crm import CrmConflict, CrmError, CrmUnreachable
@@ -565,6 +566,7 @@ async def _responder(
         etapas=etapas_siguientes(context),
         profesionales=profesionales_del_contexto(context),
         fuentes=fuentes_del_contexto(context),
+        citas=citas_del_contexto(context),
     )
     try:
         final_text = await _tool_loop(ctx, messages, runtime)
@@ -601,8 +603,11 @@ async def _responder(
     # rechace no puede volverse «conocida» para la segunda pasada.
     conocido = _lo_que_vio(messages)
     visto_hasta = len(messages)
-    motivo = _motivo_para_corregir(final_text, previos, puede_callar) or _motivo_candado(
-        final_text, runtime, conocido
+    cita_mal = _motivo_cita(final_text, runtime, tz, await ctx.store.get_offered_slots(conv.id))
+    motivo = (
+        _motivo_para_corregir(final_text, previos, puede_callar)
+        or cita_mal
+        or _motivo_candado(final_text, conocido)
     )
     if motivo is not None:
         logger.warning("turno %s: la respuesta no sirve (%s) — pido otra", crm_conv_id, motivo)
@@ -612,10 +617,12 @@ async def _responder(
         try:
             final_text = await _tool_loop(ctx, messages, runtime)
         except LlmExhausted:
-            logger.error("turno %s: el modelo se cayó al corregir — silencio + handoff error", crm_conv_id)
-            await _safe_handoff(ctx, crm_conv_id, "error", turno)
-            await ctx.store.update_conversation(conv.id, phase="cerrada", followup_due_at=None)
-            return
+            if not (cita_mal and runtime.citas) or runtime.booked:
+                logger.error("turno %s: el modelo se cayó al corregir — silencio + handoff error", crm_conv_id)
+                await _safe_handoff(ctx, crm_conv_id, "error", turno)
+                await ctx.store.update_conversation(conv.id, phase="cerrada", followup_due_at=None)
+                return
+            final_text = None  # su cita se sabe: sale el texto fijo de abajo
         # Lo que el modelo hizo en la segunda pasada también cuenta: si ahí
         # traspasó o reservó, el turno ya dejó rastro.
         puede_callar = puede_callar or runtime.handoff_reason is not None or runtime.booked or runtime.routed_out
@@ -628,8 +635,19 @@ async def _responder(
             if ajenos:
                 logger.warning("turno %s: quito %d enlace(s) inventado(s)", crm_conv_id, len(ajenos))
                 final_text = quitar_enlaces(final_text, ajenos)
-            if afirma_agendado(final_text) and not runtime.booked:
-                segundo = "volvió a dar por agendada una cita que no se agendó"
+        cita_mal_otra_vez = _motivo_cita(
+            final_text, runtime, tz, await ctx.store.get_offered_slots(conv.id)
+        )
+        if runtime.citas and not runtime.booked and (
+            cita_mal_otra_vez or (cita_mal and segundo is not None)
+        ):
+            # Barbería — insistió en decir mal la cita (o ya no contestó). No
+            # hace falta una persona: los datos están en el CRM y salen tal cual.
+            logger.warning("turno %s: sale la cita como está en el CRM", crm_conv_id)
+            final_text = texto_de_citas(runtime.citas)
+            segundo = None
+        elif cita_mal_otra_vez:
+            segundo = "volvió a dar por agendada una cita que no se agendó"
         if segundo is not None:
             logger.error(
                 "turno %s: tampoco la segunda sirve (%s) — acuse y traspaso a una persona",
@@ -899,15 +917,52 @@ def _lo_que_vio(messages: list[dict[str, Any]]) -> str:
     return "\n".join(trozos)
 
 
-def _motivo_candado(texto: str | None, runtime: Any, conocido: str) -> str | None:
-    """Lo que el lead vería y no es cierto (app/candados.py), o None."""
-    if not texto or not texto.strip():
+def _motivo_cita(
+    texto: str | None, runtime: ToolRuntime, tz: ZoneInfo, ofrecidos: list[Any]
+) -> str | None:
+    """Da por hecha una cita que no existe o que no es así, o None.
+
+    Si este turno apartó o movió, la confirmación es la fija de
+    `finalize_reply` y lo que haya escrito el modelo no sale.
+
+    Barbería — si el lead YA tenía cita, decirle que está confirmada es
+    cierto. Contestarle al modelo «no la agendaste» lo empujaba a apartarla
+    otra vez; se compara con la del CRM y, si no coincide, se le dice cuál es.
+    """
+    if runtime.booked or not texto or not texto.strip():
         return None
-    if afirma_agendado(texto) and not runtime.booked:
+    if runtime.citas:
+        if not cita_equivocada(
+            texto,
+            runtime.citas,
+            profesionales=runtime.profesionales,
+            tz=tz,
+            ahora=utcnow(),
+            ofrecidos=[s.start_utc for s in ofrecidos],
+        ):
+            return None
+        reales = "; ".join(
+            c["label"] + (f" (para: {c['para_quien']})" if c["para_quien"] else "")
+            for c in runtime.citas
+        )
+        return (
+            "la cita que decía no es como está en la agenda. Lo único que tiene el "
+            f"lead es: {reales}. Esta vez no apartaste ni moviste nada, y no debes "
+            "apartar otra: si hablas de su cita, di el día, la hora y con quién "
+            "tal cual"
+        )
+    if afirma_agendado(texto):
         return (
             "decía que la cita quedó agendada, pero no la agendaste. No la des por "
             "hecha: si falta un dato o un horario, pídelo"
         )
+    return None
+
+
+def _motivo_candado(texto: str | None, conocido: str) -> str | None:
+    """Lo que el lead vería y no es cierto (app/candados.py), o None."""
+    if not texto or not texto.strip():
+        return None
     ajenos = enlaces_ajenos(texto, conocido)
     if ajenos:
         return (

@@ -408,11 +408,17 @@ class CrmClient:
     supports_booking_agenda = True
 
     async def create_booking(
-        self, conversation_id: str, start_utc: str, agenda_id: str | None = None
+        self,
+        conversation_id: str,
+        start_utc: str,
+        agenda_id: str | None = None,
+        para_quien: str | None = None,
     ) -> dict[str, Any]:
         body = {"conversationId": conversation_id, "startUtc": start_utc}
         if agenda_id:
             body["agendaId"] = agenda_id
+        if para_quien:
+            body["paraQuien"] = para_quien
         resp = await self._request("POST", "/api/bot/bookings", json=body)
         if resp.status_code == 409:
             raise _booking_conflict(resp)
@@ -424,7 +430,11 @@ class CrmClient:
         return data
 
     async def reschedule_booking(
-        self, conversation_id: str, start_utc: str, agenda_id: str | None = None
+        self,
+        conversation_id: str,
+        start_utc: str,
+        agenda_id: str | None = None,
+        para_quien: str | None = None,
     ) -> dict[str, Any]:
         """Mueve la PRÓXIMA cita activa del lead a otro horario ofrecido.
 
@@ -434,6 +444,8 @@ class CrmClient:
         body = {"conversationId": conversation_id, "startUtc": start_utc}
         if agenda_id:
             body["agendaId"] = agenda_id
+        if para_quien:
+            body["paraQuien"] = para_quien
         resp = await self._request("PATCH", "/api/bot/bookings", json=body)
         if resp.status_code == 409:
             raise _booking_conflict(resp)

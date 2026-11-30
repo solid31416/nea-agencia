@@ -18,6 +18,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.citas import citas_del_crm, citas_para_llm
 from app.crm import (
     AgendaUnavailable,
     CrmConflict,
@@ -151,6 +152,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "le da igual, el que dice la etiqueta del horario."
                         ),
                     },
+                    "para_quien": {
+                        "type": "string",
+                        "description": (
+                            "Solo si la cita es para OTRA persona que el lead "
+                            "nombró: quién, siempre igual (p. ej. 'hijo'). Si "
+                            "ya hay una de otra persona y esta es para el "
+                            "lead, 'cliente'. Un «sí» repetido NO es otra "
+                            "cita: nunca lo uses para apartar de nuevo."
+                        ),
+                    },
                 },
                 "required": ["start_utc", "dia_confirmado"],
             },
@@ -182,6 +193,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "Solo si el negocio tiene varios PROFESIONALES en "
                             "el contexto: con quién aceptó el lead la cita. Si "
                             "le da igual, el que dice la etiqueta del horario."
+                        ),
+                    },
+                    "para_quien": {
+                        "type": "string",
+                        "description": (
+                            "Solo si el lead tiene varias citas: de quién es "
+                            "la que se mueve, como dice el contexto ('cliente' "
+                            "si es la suya)."
                         ),
                     },
                 },
@@ -692,8 +711,13 @@ class ToolRuntime:
         etapas: list[str] | None = None,
         profesionales: list[dict[str, str]] | None = None,
         fuentes: list[dict[str, str]] | None = None,
+        citas: list[dict[str, Any]] | None = None,
     ) -> None:
         self._ctx = ctx
+        # Barbería — las citas por venir del lead según el CRM (app/citas.py).
+        # None ⇒ no se sabe, y las citas se tratan como siempre. El contexto
+        # de cloud solo trae la próxima: no sirve para comparar.
+        self.citas = citas if getattr(ctx.crm, "supports_booking_agenda", False) else None
         # vocerocrm-cloud 243 — dónde puede buscar (`sources` del contexto).
         self.fuentes: list[dict[str, str]] = list(fuentes or [])
         self.consultas_fuente = 0
@@ -717,6 +741,7 @@ class ToolRuntime:
         self.handoff_reason: str | None = None  # se ejecuta DESPUÉS de la despedida
         self.booked = False
         self.booking_confirmation: dict[str, Any] | None = None
+        self.reschedule_confirmation: dict[str, Any] | None = None
         self.routed_out = False
         self.proposed = False
         self.etapa_movida: str | None = None
@@ -1059,6 +1084,64 @@ class ToolRuntime:
             ],
         }
 
+    def _para_quien(self, args: dict[str, Any]) -> dict[str, str]:
+        """`para_quien` si lo mandó el modelo y el CRM lo entiende."""
+        valor = args.get("para_quien")
+        if not isinstance(valor, str) or not valor.strip():
+            return {}
+        if not getattr(self._ctx.crm, "supports_booking_agenda", False):
+            return {}
+        return {"para_quien": " ".join(valor.split())[:60]}
+
+    def _ya_tiene_cita(self, citas: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": "ya_tiene_cita",
+            "citas": citas_para_llm(citas),
+            "detalle": (
+                "NO se apartó otra. Si el lead solo está confirmando, dile que "
+                "su cita sigue en pie, con su label tal cual. Si quiere "
+                "cambiarla, usa reschedule_session. SOLO si pidió con claridad "
+                "una cita ADICIONAL para otra persona, vuelve a llamar con "
+                "`para_quien`. Si quiere dos para la misma persona, handoff"
+            ),
+        }
+
+    async def _conflicto_de_cita(self, exc: CrmConflict) -> dict[str, Any] | None:
+        """El 409 que protege las citas del lead; None si es otro."""
+        if exc.code in ("already_booked", "which_booking"):
+            citas = citas_del_crm(exc.payload.get("bookings"))
+            # El contexto de este turno puede ser de antes de la cita (una
+            # reserva que entró pero cuya respuesta se perdió).
+            if not self.citas:
+                self.citas = citas or self.citas
+            if exc.code == "already_booked":
+                return self._ya_tiene_cita(citas)
+            return {
+                "ok": False,
+                "error": "cual_cita",
+                "citas": citas_para_llm(citas),
+                "detalle": (
+                    "NO se movió ninguna: vuelve a llamar con `para_quien` = de "
+                    "quién es la que se mueve, como dice `citas` ('cliente' si "
+                    "es la suya). Si no sabes cuál, pregúntale"
+                ),
+            }
+        if exc.code == "offer_not_seen":
+            return {
+                "ok": False,
+                "error": "falta_que_la_acepte",
+                "citas": citas_para_llm(self.citas or []),
+                "detalle": (
+                    "NO se apartó nada: el lead ya tiene cita y todavía no ha "
+                    "visto este horario. Si `citas` ya trae la que pide, dile "
+                    "que sigue en pie y no apartes otra. Si de verdad es otra, "
+                    "nómbrale el día y la hora, pregúntale si la apartas y "
+                    "espera su SIGUIENTE mensaje para reservar"
+                ),
+            }
+        return None
+
     @staticmethod
     def _detalle_ocupado(profesional: dict[str, str] | None) -> str:
         if profesional is None:
@@ -1132,6 +1215,11 @@ class ToolRuntime:
         }
 
     async def _book_session(self, args: dict[str, Any]) -> dict[str, Any]:
+        para_quien = self._para_quien(args)
+        if self.citas and not para_quien:
+            # El CRM respondería lo mismo; así el modelo no vuelve a ofrecer
+            # horarios a quien solo está confirmando.
+            return self._ya_tiene_cita(self.citas)
         chosen, error = await self._resolve_offered(args, "book_session")
         if error is not None or chosen is None:
             return error or {"ok": False, "error": "slot_no_ofrecido"}
@@ -1147,7 +1235,7 @@ class ToolRuntime:
                 )
             else:
                 result = await self._ctx.crm.create_booking(
-                    self._crm_conv_id, _iso_z(chosen.start_utc), **agenda
+                    self._crm_conv_id, _iso_z(chosen.start_utc), **agenda, **para_quien
                 )
         except SlotTaken as exc:
             # El slot se ocupó entre oferta y elección: alternativas frescas.
@@ -1163,6 +1251,11 @@ class ToolRuntime:
             return await self._resync_offer(exc, "book_session")
         except AgendaUnavailable:
             return self._sin_agenda()
+        except CrmConflict as exc:
+            conflicto = await self._conflicto_de_cita(exc)
+            if conflicto is None:
+                raise
+            return conflicto
         await self._ctx.store.clear_offered_slots(self._conv.id)
         self.booked = True
         meeting_url, link_pending = _meeting(result)
@@ -1207,7 +1300,15 @@ class ToolRuntime:
         y Zoom, no de dónde es el enlace). Decir "Zoom" a quien le llegó un
         Meet es justo la clase de dato inventado que el agente no dice.
         """
+        movida = self.reschedule_confirmation
         data = self.booking_confirmation
+        if movida and not data:
+            # Barbería — al mover, igual que al apartar: la hora es la de la
+            # agenda. «La cita» y no «tu cita»: puede ser la de su hijo.
+            partes = [f"Listo, la cita quedó cambiada para {movida['label']}."]
+            if movida["meeting_url"]:
+                partes.append(f"Enlace de la reunión: {movida['meeting_url']}")
+            return "\n\n".join(partes)
         if not data:
             return text
         label = data.get("label") or "el horario acordado"
@@ -1218,6 +1319,8 @@ class ToolRuntime:
             parts.append("El enlace de la videollamada te llegará por aquí en un momento.")
         if data.get("reminder_consent"):
             parts.append("También quedaron activados los recordatorios que autorizaste.")
+        if movida:
+            parts.append(f"Y la otra cita quedó cambiada para {movida['label']}.")
         return "\n\n".join(parts)
 
     async def _reschedule_session(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1235,7 +1338,10 @@ class ToolRuntime:
                 result = await self._ctx.crm.reschedule_booking(self._crm_conv_id, _iso_z(chosen.start_utc), selection_token=str(args["selection_token"]))
             else:
                 result = await self._ctx.crm.reschedule_booking(
-                    self._crm_conv_id, _iso_z(chosen.start_utc), **agenda
+                    self._crm_conv_id,
+                    _iso_z(chosen.start_utc),
+                    **agenda,
+                    **self._para_quien(args),
                 )
         except SlotTaken as exc:
             fresh = _slots_from_payload(self._conv.id, exc.slots)
@@ -1257,15 +1363,23 @@ class ToolRuntime:
                     "error": "sin_cita",
                     "detalle": "el lead no tiene cita por delante; usa book_session",
                 }
-            raise
+            conflicto = await self._conflicto_de_cita(exc)
+            if conflicto is None:
+                raise
+            return conflicto
         await self._ctx.store.clear_offered_slots(self._conv.id)
         self.booked = True
+        label = (
+            _etiqueta_real(chosen.label, result.get("label"), self.profesionales)
+            or result.get("label")
+        )
+        meeting_url, link_pending = _meeting(result)
+        self.reschedule_confirmation = {"label": label, "meeting_url": meeting_url}
         return {
             "ok": True,
-            "label": _etiqueta_real(chosen.label, result.get("label"), self.profesionales)
-            or result.get("label"),
-            "meeting_url": _meeting(result)[0],
-            "enlace_pendiente": _meeting(result)[1],
+            "label": label,
+            "meeting_url": meeting_url,
+            "enlace_pendiente": link_pending,
             "instrucciones": (
                 "confirma que quedó movida, con el día COMPLETO y la hora tal "
                 "cual dice label; el link de la videollamada sigue siendo el "

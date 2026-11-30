@@ -75,6 +75,9 @@ class CrmDeEnsayo:
         self.citas: list[dict[str, Any]] = []
         self._perfil = _perfil_desde_contexto(contexto)
         self.supports_agenda_v2 = "agenda_v2" in capacidades
+        # Como el cliente de cloud: al apartar no entiende `agendaId` ni
+        # `paraQuien`. Sin esto, preguntarlo revienta en `__getattr__`.
+        self.supports_booking_agenda = False
         self.supports_coordination = bool(
             (contexto.get("agent") or {}).get("coordinationFollowupEnabled")
         )

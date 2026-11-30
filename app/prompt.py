@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import json
+from app.citas import citas_del_contexto
 from app.profile import BusinessProfile
 from app.state import Conversation, OfferedSlot
 from app.tools import etapas_siguientes, fuentes_del_contexto
@@ -383,6 +384,7 @@ def _booking_lines(booking: object, now: datetime) -> list[str]:
             "No agendes otra. Si quiere moverla, usa reschedule_session (no "
             "book_session)." + _enlace(nxt)
         )
+        lines.extend(_lineas_varias_citas(booking))
 
     pasada = booking.get("unresolved")
     if isinstance(pasada, dict):
@@ -416,6 +418,32 @@ def _booking_lines(booking: object, now: datetime) -> list[str]:
             "falla\" ni \"por alguna razón\"."
         )
     return lines
+
+
+def _lineas_varias_citas(booking: dict) -> list[str]:
+    """Barbería — la del lead y las de otras personas (`paraQuien`).
+
+    El CRM no aparta otra para la misma persona: esto solo le dice al modelo
+    cómo pedir la que sí es otra. Sin `agendas` no se dice nada.
+    """
+    if not booking.get("agendas"):
+        return []
+    citas = citas_del_contexto({"booking": booking}) or []
+    lineas = []
+    if len(citas) > 1 or any(c["para_quien"] for c in citas):
+        detalle = "; ".join(f"{c['label']} (de: {c['para_quien'] or 'cliente'})" for c in citas)
+        lineas.append(
+            f"- Sus citas por venir y de quién son: {detalle}. Para mover una, "
+            "manda `para_quien` con ese mismo nombre."
+        )
+    lineas.append(
+        "- Si el lead dice «sí», «va» o «apártala» y esa cita ya está aquí, solo "
+        "confirma que sigue en pie, con su día, hora y profesional tal cual: NO "
+        "llames book_session. Otra cita SOLO si la pide con claridad para otra "
+        "persona: primero ofrécele horarios y, cuando elija, book_session con "
+        "`para_quien`. Si quiere otra para la misma persona, handoff."
+    )
+    return lineas
 
 
 def _linea_cerrada(cerrada: dict) -> str:
