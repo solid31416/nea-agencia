@@ -18,6 +18,12 @@ from datetime import date, datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.cancelacion import (
+    respuesta_del_lead,
+    texto_cancelada,
+    texto_pregunta,
+    ya_se_pregunto,
+)
 from app.citas import citas_del_crm, citas_para_llm
 from app.crm import (
     AgendaUnavailable,
@@ -434,6 +440,40 @@ AGENDA_V2_SCHEMAS = [
     {"type": "function", "function": {"name": "cancel_session", "description": "Cancela la cita seleccionada SOLO después de confirmación explícita del cliente. Usa el selectionToken devuelto por list_bookings.", "parameters": {"type": "object", "properties": {"selection_token": {"type": "string"}, "confirmation": {"type": "boolean"}}, "required": ["selection_token", "confirmation"]}}},
 ]
 
+# Barbería — solo si el CRM deja cancelar (`booking.canCancel`). No lleva
+# ningún «ya confirmó»: eso lo comprueba el código (app/cancelacion.py).
+CANCELAR_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "cancel_booking",
+        "description": (
+            "El lead quiere CANCELAR una cita por venir, sin cambiarla por "
+            "otra hora. Llámala en cuanto lo pida: la primera vez no cancela, "
+            "le manda la pregunta de confirmación. Cuando la conteste que sí, "
+            "llámala otra vez y la cancela."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "para_quien": {
+                    "type": "string",
+                    "description": (
+                        "Solo si el lead tiene varias citas: de quién es la "
+                        "que se cancela, como dice el contexto ('cliente' si "
+                        "es la suya). Una cita a la vez."
+                    ),
+                },
+            },
+        },
+    },
+}
+
+
+def con_cancelar(schemas: list[dict[str, Any]], puede: bool) -> list[dict[str, Any]]:
+    """El catálogo del turno más `cancel_booking` si este CRM deja cancelar."""
+    return schemas + [CANCELAR_SCHEMA] if puede else schemas
+
+
 # Herramientas que solo tienen sentido si el CRM agenda.
 AGENDA_TOOLS = frozenset({"propose_slots", "book_session", "reschedule_session"})
 
@@ -448,6 +488,7 @@ CLAVE_DE_HERRAMIENTA = {
     "cancel_session": "agendar",
     "coordination_consent": "agendar",
     "reschedule_session": "reprogramar",
+    "cancel_booking": "reprogramar",
     "route_out": "salida",
     "handoff": "escalar",
 }
@@ -712,8 +753,18 @@ class ToolRuntime:
         profesionales: list[dict[str, str]] | None = None,
         fuentes: list[dict[str, str]] | None = None,
         citas: list[dict[str, Any]] | None = None,
+        puede_cancelar: bool = False,
+        ultimo_de_nea: str | None = None,
+        respuesta: str | None = None,
     ) -> None:
         self._ctx = ctx
+        # Barbería — cancelar (app/cancelacion.py): lo último que Nea le dijo
+        # al lead, si es reciente, y lo que el lead contestó.
+        self.puede_cancelar = puede_cancelar
+        self._ultimo_de_nea = ultimo_de_nea
+        self._respuesta = respuesta
+        self.por_cancelar: dict[str, Any] | None = None
+        self.cancelada: dict[str, Any] | None = None
         # Barbería — las citas por venir del lead según el CRM (app/citas.py).
         # None ⇒ no se sabe, y las citas se tratan como siempre. El contexto
         # de cloud solo trae la próxima: no sirve para comparar.
@@ -768,6 +819,8 @@ class ToolRuntime:
                 return await self._book_session(args)
             if name == "reschedule_session":
                 return await self._reschedule_session(args)
+            if name == "cancel_booking" and self.puede_cancelar:
+                return await self._cancel_booking(args)
             if name == "route_out":
                 return await self._route_out()
             if name == "handoff":
@@ -1122,9 +1175,21 @@ class ToolRuntime:
                 "error": "cual_cita",
                 "citas": citas_para_llm(citas),
                 "detalle": (
-                    "NO se movió ninguna: vuelve a llamar con `para_quien` = de "
-                    "quién es la que se mueve, como dice `citas` ('cliente' si "
-                    "es la suya). Si no sabes cuál, pregúntale"
+                    "NO se cambió ninguna: vuelve a llamar con `para_quien` = de "
+                    "quién es la cita, como dice `citas` ('cliente' si es la "
+                    "suya). Si no sabes cuál, pregúntale"
+                ),
+            }
+        if exc.code == "booking_changed":
+            self.citas = citas_del_crm(exc.payload.get("bookings"))
+            return {
+                "ok": False,
+                "error": "la_cita_cambio",
+                "citas": citas_para_llm(self.citas),
+                "detalle": (
+                    "NO se canceló nada: la cita cambió de hora o ya empezó. "
+                    "Dile cómo quedó según `citas` y pregúntale qué quiere "
+                    "hacer. Si ya empezó, handoff"
                 ),
             }
         if exc.code == "offer_not_seen":
@@ -1300,6 +1365,30 @@ class ToolRuntime:
         y Zoom, no de dónde es el enlace). Decir "Zoom" a quien le llegó un
         Meet es justo la clase de dato inventado que el agente no dice.
         """
+        texto = self._confirmacion_fija(text)
+        cancelacion = self.texto_cancelacion()
+        if cancelacion is None:
+            return texto
+        if self.booking_confirmation or self.reschedule_confirmation:
+            return f"{cancelacion}\n\n{texto}"
+        return cancelacion
+
+    def texto_cancelacion(self) -> str | None:
+        """Barbería — lo que sale si en este turno se canceló o hay que confirmarlo.
+
+        Si el turno pasa con una persona, no se pregunta: nadie de este lado
+        leería el «sí».
+        """
+        partes = []
+        if self.cancelada:
+            partes.append(texto_cancelada(self.cancelada))
+        if self.por_cancelar and self.handoff_reason is None:
+            partes.append(texto_pregunta(self.por_cancelar))
+        elif self.cancelada and not self.booked and self.handoff_reason is None:
+            partes.append("Si quieres apartar otra, dime qué día te acomoda.")
+        return "\n\n".join(partes) or None
+
+    def _confirmacion_fija(self, text: str) -> str:
         movida = self.reschedule_confirmation
         data = self.booking_confirmation
         if movida and not data:
@@ -1384,6 +1473,97 @@ class ToolRuntime:
                 "confirma que quedó movida, con el día COMPLETO y la hora tal "
                 "cual dice label; el link de la videollamada sigue siendo el "
                 "mismo salvo que aquí venga otro"
+            ),
+        }
+
+    async def _cancel_booking(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Pregunta con los datos del CRM y, si el lead ya dijo que sí, cancela.
+
+        El modelo no decide si hubo confirmación. Llamarla dos veces en el
+        mismo turno no cancela: lo último que leyó el lead sigue siendo igual.
+        """
+        try:
+            propuesta = await self._ctx.crm.cancel_own_booking(
+                self._crm_conv_id, **self._para_quien(args)
+            )
+            cruda = propuesta.get("booking") or {}
+            leidas = citas_del_crm([cruda])
+            if not leidas or not cruda.get("id"):
+                raise CrmError("cancelar no dijo cuál cita")
+            cita = leidas[0]
+            if not self.se_le_pregunto(cita):
+                return self._pregunta_si_cancela(cita)
+            respuesta = respuesta_del_lead(self._respuesta)
+            if respuesta == "otra":
+                return self._pregunta_si_cancela(cita)
+            if respuesta != "si":
+                return {
+                    "ok": False,
+                    "error": "no_la_acepto",
+                    "cita": cita["label"],
+                    "detalle": (
+                        "NO se canceló nada: la cita sigue en pie y el lead no "
+                        "dijo que sí. Contesta lo que preguntó o pidió. Si "
+                        "quiere otra hora, usa propose_slots y "
+                        "reschedule_session"
+                    ),
+                }
+            hecha = await self._ctx.crm.cancel_own_booking(
+                self._crm_conv_id,
+                confirmed={"bookingId": str(cruda["id"]), "startUtc": str(cruda["startUtc"])},
+            )
+        except CrmConflict as exc:
+            if exc.code == "no_booking":
+                return {
+                    "ok": False,
+                    "error": "sin_cita",
+                    "detalle": (
+                        "el lead no tiene citas por venir y en esta llamada no "
+                        "se canceló nada. Guíate por el contexto"
+                    ),
+                }
+            conflicto = await self._conflicto_de_cita(exc)
+            if conflicto is None:
+                raise
+            return conflicto
+        if hecha.get("cancelled") is not True:
+            raise CrmError("cancelar no confirmó que se canceló")
+        self.cancelada, self.por_cancelar = cita, None
+        self.citas = [
+            c
+            for c in self.citas or []
+            if (c["inicio"], c["para_quien"]) != (cita["inicio"], cita["para_quien"])
+        ]
+        # Un «sí» de más no debe apartar lo que se ofreció antes.
+        await self._ctx.store.clear_offered_slots(self._conv.id)
+        return {
+            "ok": True,
+            "cancelada": cita["label"],
+            "instrucciones": "el aviso al lead sale solo. No la vuelvas a llamar por esta cita",
+        }
+
+    def se_le_pregunto(self, cita: dict[str, Any]) -> bool:
+        """¿Lo último que se le dijo al lead fue si cancela esta cita?"""
+        return ya_se_pregunto(self._ultimo_de_nea, cita)
+
+    def _pregunta_si_cancela(self, cita: dict[str, Any]) -> dict[str, Any]:
+        if self.por_cancelar is not None and self.por_cancelar != cita:
+            return {
+                "ok": False,
+                "error": "una_a_la_vez",
+                "detalle": (
+                    f"NO se canceló nada: primero se confirma {self.por_cancelar['label']}; "
+                    "la otra, después"
+                ),
+            }
+        self.por_cancelar = cita
+        return {
+            "ok": False,
+            "error": "falta_que_confirme",
+            "cita": cita["label"],
+            "detalle": (
+                "todavía NO está cancelada: la pregunta de confirmación le "
+                "llega sola. Espera su SIGUIENTE mensaje; no hagas handoff"
             ),
         }
 

@@ -18,6 +18,12 @@ from zoneinfo import ZoneInfo
 
 from app import media
 from app.agenda import agenda_vigente
+from app.cancelacion import (
+    cita_cancelada,
+    dice_cancelada,
+    pregunta_vigente,
+    texto_pregunta,
+)
 from app.citas import cita_equivocada, citas_del_contexto, texto_de_citas
 from app.config import canonical_identity
 from app.cierres import todo_es_cierre
@@ -47,6 +53,7 @@ from app.prompt import build_system_prompt, zona_del_negocio
 from app.state import AppContext, BotMessage, InboundMessage, utcnow
 from app.tools import (
     ToolRuntime,
+    con_cancelar,
     con_mover_etapa,
     etapas_siguientes,
     profesionales_del_contexto,
@@ -482,6 +489,7 @@ async def _responder(
     # La zona es la del negocio de ESTE turno (la manda el CRM), no la de la
     # instancia: una Nea atiende a negocios de zonas distintas.
     tz = zona_del_negocio(context, _agent_tz(settings))
+    cancelar = _puede_cancelar(ctx, context, profile)
     system = build_system_prompt(
         profile=profile,
         context=context,
@@ -492,6 +500,7 @@ async def _responder(
         tz=tz,
         recordatorios=bool(getattr(ctx.crm, "supports_agenda_v2", False)),
         canal=next((m.channel for m in inbound if m.channel), None),
+        cancelar=cancelar,
     )
     if turno.atencion_humana:
         # vocerocrm-cloud 238: vuelve tras una persona del equipo. Sin el campo
@@ -567,20 +576,24 @@ async def _responder(
         profesionales=profesionales_del_contexto(context),
         fuentes=fuentes_del_contexto(context),
         citas=citas_del_contexto(context),
+        puede_cancelar=cancelar,
+        **_lo_que_contesta(recientes),
     )
     try:
         final_text = await _tool_loop(ctx, messages, runtime)
     except LlmExhausted as exc:
-        logger.error(
-            "turno %s: LLM agotó reintentos (%s) — silencio + handoff error",
-            identity,
-            exc,
-        )
-        await _safe_handoff(ctx, crm_conv_id, "error", turno)
-        await ctx.store.update_conversation(
-            conv.id, phase="cerrada", followup_due_at=None
-        )
-        return
+        if runtime.texto_cancelacion() is None:
+            logger.error(
+                "turno %s: LLM agotó reintentos (%s) — silencio + handoff error",
+                identity,
+                exc,
+            )
+            await _safe_handoff(ctx, crm_conv_id, "error", turno)
+            await ctx.store.update_conversation(
+                conv.id, phase="cerrada", followup_due_at=None
+            )
+            return
+        final_text = None  # lo que sigue no lo escribe el modelo
 
     # Última red antes de enviar (237, «nunca calla sin rastro»): el modelo no
     # escribió nada, se le acabaron las rondas de herramientas, repitió un
@@ -603,13 +616,19 @@ async def _responder(
     # rechace no puede volverse «conocida» para la segunda pasada.
     conocido = _lo_que_vio(messages)
     visto_hasta = len(messages)
-    cita_mal = _motivo_cita(final_text, runtime, tz, await ctx.store.get_offered_slots(conv.id))
+    otra = cita_cancelada(context)
+    primero = final_text
+    cita_mal = _motivo_cita(
+        final_text, runtime, tz, await ctx.store.get_offered_slots(conv.id), otra
+    )
     motivo = (
         _motivo_para_corregir(final_text, previos, puede_callar)
         or cita_mal
         or _motivo_candado(final_text, conocido)
     )
-    if motivo is not None:
+    # Barbería — si hay que confirmar una cancelación o ya se hizo, el texto es
+    # fijo: no hay nada del modelo que corregir.
+    if motivo is not None and runtime.texto_cancelacion() is None:
         logger.warning("turno %s: la respuesta no sirve (%s) — pido otra", crm_conv_id, motivo)
         if final_text and final_text.strip():
             messages.append({"role": "assistant", "content": final_text})
@@ -617,12 +636,15 @@ async def _responder(
         try:
             final_text = await _tool_loop(ctx, messages, runtime)
         except LlmExhausted:
-            if not (cita_mal and runtime.citas) or runtime.booked:
+            if runtime.texto_cancelacion() is None and (
+                not (cita_mal and runtime.citas) or runtime.booked
+            ):
                 logger.error("turno %s: el modelo se cayó al corregir — silencio + handoff error", crm_conv_id)
                 await _safe_handoff(ctx, crm_conv_id, "error", turno)
                 await ctx.store.update_conversation(conv.id, phase="cerrada", followup_due_at=None)
                 return
             final_text = None  # su cita se sabe: sale el texto fijo de abajo
+        rechazado = final_text
         # Lo que el modelo hizo en la segunda pasada también cuenta: si ahí
         # traspasó o reservó, el turno ya dejó rastro.
         puede_callar = puede_callar or runtime.handoff_reason is not None or runtime.booked or runtime.routed_out
@@ -636,15 +658,30 @@ async def _responder(
                 logger.warning("turno %s: quito %d enlace(s) inventado(s)", crm_conv_id, len(ajenos))
                 final_text = quitar_enlaces(final_text, ajenos)
         cita_mal_otra_vez = _motivo_cita(
-            final_text, runtime, tz, await ctx.store.get_offered_slots(conv.id)
+            final_text, runtime, tz, await ctx.store.get_offered_slots(conv.id), otra
         )
-        if runtime.citas and not runtime.booked and (
+        if runtime.texto_cancelacion() is not None:
+            segundo = None
+        elif runtime.citas and not runtime.booked and (
             cita_mal_otra_vez or (cita_mal and segundo is not None)
         ):
             # Barbería — insistió en decir mal la cita (o ya no contestó). No
             # hace falta una persona: los datos están en el CRM y salen tal cual.
             logger.warning("turno %s: sale la cita como está en el CRM", crm_conv_id)
             final_text = texto_de_citas(runtime.citas)
+            # Quería decirle que ya quedó cancelada: lo que falta es
+            # confirmarlo. Si otra sí se canceló, solo si se le preguntó por
+            # esta: puede que hablara de la otra.
+            if (
+                len(runtime.citas) == 1
+                and runtime.puede_cancelar
+                and (otra is None or runtime.se_le_pregunto(runtime.citas[0]))
+                and any(
+                    dice_cancelada(t, runtime.citas, tz=tz, otra=otra)
+                    for t in (primero, rechazado)
+                )
+            ):
+                final_text = texto_pregunta(runtime.citas[0])
             segundo = None
         elif cita_mal_otra_vez:
             segundo = "volvió a dar por agendada una cita que no se agendó"
@@ -664,6 +701,11 @@ async def _responder(
             await _safe_handoff(ctx, crm_conv_id, "sin_respuesta", turno)
             await ctx.store.update_conversation(conv.id, phase="cerrada", followup_due_at=None)
             return
+
+    # Barbería — lo de la cancelación va tal cual. Se pone antes de buscar
+    # promesas: un «le aviso al equipo» que no va a salir no pausa la IA justo
+    # cuando el lead tiene que contestar «sí».
+    final_text = runtime.texto_cancelacion() or final_text
 
     # Backstop determinista: al tercer strike el handoff SUCEDE, lo haya
     # llamado el modelo o no (la regla de negocio no depende de su humor).
@@ -725,7 +767,12 @@ async def _responder(
         updates["stalled_at"] = cerrada_en
         updates["phase"] = "cerrada"
         updates["followup_due_at"] = None
-    elif runtime.handoff_reason is not None or runtime.booked or runtime.routed_out:
+    elif (
+        runtime.handoff_reason is not None
+        or runtime.booked
+        or runtime.routed_out
+        or runtime.texto_cancelacion() is not None
+    ):
         updates["phase"] = "cerrada"
         updates["followup_due_at"] = None
     else:
@@ -917,8 +964,36 @@ def _lo_que_vio(messages: list[dict[str, Any]]) -> str:
     return "\n".join(trozos)
 
 
+def _puede_cancelar(ctx: AppContext, context: dict[str, Any], profile: Any) -> bool:
+    """Barbería — ¿el CRM deja cancelar, y el negocio lo tiene encendido?"""
+    booking = context.get("booking")
+    return bool(
+        ctx.agenda_enabled
+        and getattr(ctx.crm, "supports_booking_agenda", False)
+        and isinstance(booking, dict)
+        and booking.get("canCancel") is True
+        and profile.permite("reprogramar")
+    )
+
+
+def _lo_que_contesta(recientes: list[BotMessage]) -> dict[str, str | None]:
+    """Barbería — lo último que dijo Nea y lo que el lead escribió después."""
+    i = next((i for i in reversed(range(len(recientes))) if recientes[i].role == "assistant"), None)
+    if i is None:
+        return {}
+    nea = recientes[i]
+    return {
+        "ultimo_de_nea": pregunta_vigente(nea.content, nea.created_at, utcnow()),
+        "respuesta": "\n".join(m.content for m in recientes[i + 1 :] if m.role == "user"),
+    }
+
+
 def _motivo_cita(
-    texto: str | None, runtime: ToolRuntime, tz: ZoneInfo, ofrecidos: list[Any]
+    texto: str | None,
+    runtime: ToolRuntime,
+    tz: ZoneInfo,
+    ofrecidos: list[Any],
+    otra_cancelada: dict[str, Any] | None = None,
 ) -> str | None:
     """Da por hecha una cita que no existe o que no es así, o None.
 
@@ -931,6 +1006,15 @@ def _motivo_cita(
     """
     if runtime.booked or not texto or not texto.strip():
         return None
+    if runtime.puede_cancelar and dice_cancelada(
+        texto, runtime.citas, tz=tz, otra=otra_cancelada
+    ):
+        return (
+            "daba por cancelada una cita que sigue en la agenda, o no decía cuál. "
+            "Si el lead pidió o confirmó cancelarla, llama cancel_booking. Si "
+            "hablabas de otra que ya se había cancelado, di su hora. Si no, no "
+            "digas que se canceló"
+        )
     if runtime.citas:
         if not cita_equivocada(
             texto,
@@ -1049,13 +1133,16 @@ async def _tool_loop(
             messages,
             tools=con_consultar_fuente(
                 solo_encendidas(
-                    con_mover_etapa(
-                        tool_schemas(
-                            ctx.agenda_enabled,
-                            bool(getattr(ctx.crm, "supports_agenda_v2", False)),
-                            bool(getattr(ctx.crm, "supports_coordination", False)),
+                    con_cancelar(
+                        con_mover_etapa(
+                            tool_schemas(
+                                ctx.agenda_enabled,
+                                bool(getattr(ctx.crm, "supports_agenda_v2", False)),
+                                bool(getattr(ctx.crm, "supports_coordination", False)),
+                            ),
+                            getattr(runtime, "etapas", []),
                         ),
-                        getattr(runtime, "etapas", []),
+                        ctx.agenda_enabled and getattr(runtime, "puede_cancelar", False),
                     ),
                     getattr(runtime, "_profile", None),
                 ),

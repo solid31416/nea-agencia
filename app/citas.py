@@ -88,9 +88,10 @@ _AFIRMA = re.compile(
     r"sigue en pie|te esper(?:a|o|amos|an)|nos vemos|(?:tu|su) cita|tus citas)\b"
 )
 
-# Habla de la agenda o del local, no de una cita ya hecha.
+# Habla de la agenda, del local o de una cancelada (esa la revisa
+# app/cancelacion.py), no de una cita ya hecha.
 _NO_ES_CITA = re.compile(
-    r"\b(?:hay|libres?|lugar|disponibles?|disponibilidad|huecos?|opcion(?:es)?|"
+    r"\b(?:cancelad[ao]s?|hay|libres?|lugar|disponibles?|disponibilidad|huecos?|opcion(?:es)?|"
     r"horarios?|abrimos|abre|abren|cerramos|cierra|cierran|atendemos|puedo|"
     r"podria|podemos|prefieres|si (?:quieres|gustas|te|prefieres|necesitas)|"
     r"te (?:propongo|ofrezco|late)|seria|ocupad[ao]s?|desde las|hasta las)\b"

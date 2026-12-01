@@ -109,6 +109,27 @@ def nombre_del_canal(canal: str | None) -> str:
     return NOMBRES_DE_CANAL.get(clave) or clave.capitalize()
 
 
+_CANCELAR_CON_EL_EQUIPO = "→ Si quiere CANCELAR: handoff — esa la decide el equipo."
+_MOVER = "- reschedule_session: mover la cita YA agendada a otro slot ofrecido, con el mismo protocolo de confirmación."
+
+
+def _con_cancelar(text: str) -> str:
+    """Barbería — el chasis cuando este CRM deja cancelar (`booking.canCancel`)."""
+    text = text.replace(
+        _CANCELAR_CON_EL_EQUIPO,
+        "→ Si quiere CANCELAR: llama cancel_booking en cuanto lo pida; no es handoff, "
+        "aunque antes en esta conversación se haya pasado al equipo. No se lo preguntes "
+        "tú: la primera vez, la herramienta le manda la pregunta de confirmación. Cuando "
+        "la conteste que sí, llámala otra vez. Solo está cancelada si la herramienta "
+        "responde `cancelada`: antes no digas que ya quedó. Si lo que quiere es otro día, "
+        "otra hora u otro profesional, eso es MOVER, no cancelar.",
+    )
+    return text.replace(
+        _MOVER,
+        f"{_MOVER}\n- cancel_booking: cancelar una cita por venir (una a la vez).",
+    )
+
+
 def _chassis(profile: BusinessProfile, canal: str | None = None) -> str:
     """El chasis, con el canal por el que escribe el lead.
 
@@ -407,6 +428,18 @@ def _booking_lines(booking: object, now: datetime) -> list[str]:
     cerrada = booking.get("lastClosed")
     if not isinstance(nxt, dict) and isinstance(cerrada, dict):
         lines.append(_linea_cerrada(cerrada))
+    elif (
+        isinstance(cerrada, dict)
+        and booking.get("canCancel") is True
+        and cerrada.get("status") == "cancelada"
+    ):
+        # Barbería — canceló la del hijo y la suya sigue: que no las confunda.
+        para = f" (de: {cerrada['paraQuien']})" if cerrada.get("paraQuien") else ""
+        lines.append(
+            f"- Aparte, la cita del {cerrada.get('label') or cerrada.get('startUtc')}"
+            f"{para} ya está CANCELADA. Es otra: las de arriba siguen en pie. Si "
+            "hablas de la cancelada, di su hora."
+        )
 
     if not isinstance(nxt, dict) and not isinstance(pasada, dict):
         lines.append(
@@ -433,7 +466,8 @@ def _lineas_varias_citas(booking: dict) -> list[str]:
     if len(citas) > 1 or any(c["para_quien"] for c in citas):
         detalle = "; ".join(f"{c['label']} (de: {c['para_quien'] or 'cliente'})" for c in citas)
         lineas.append(
-            f"- Sus citas por venir y de quién son: {detalle}. Para mover una, "
+            f"- Sus citas por venir y de quién son: {detalle}. Para mover "
+            f"{'o cancelar ' if booking.get('canCancel') is True else ''}una, "
             "manda `para_quien` con ese mismo nombre."
         )
     lineas.append(
@@ -488,6 +522,7 @@ def build_system_prompt(
     tz: ZoneInfo | None = None,
     recordatorios: bool = False,
     canal: str | None = None,
+    cancelar: bool = False,
 ) -> str:
     """Chasis + perfil del negocio + bloque de contexto vivo de esta conversación.
 
@@ -608,8 +643,9 @@ def build_system_prompt(
 
     lines.extend(_booking_lines((context or {}).get("booking"), now))
 
+    chasis = _chassis(profile, canal or ((context or {}).get("contact") or {}).get("channel"))
     return (
-        _chassis(profile, canal or ((context or {}).get("contact") or {}).get("channel"))
+        (_con_cancelar(chasis) if cancelar else chasis)
         + "\n\n"
         + _business_block(profile)
         + "\n"

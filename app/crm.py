@@ -461,6 +461,33 @@ class CrmClient:
         data: dict[str, Any] = resp.json()
         return data
 
+    async def cancel_own_booking(
+        self,
+        conversation_id: str,
+        para_quien: str | None = None,
+        confirmed: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Barbería — cancelar, en dos pasos (`booking.canCancel` del contexto).
+
+        Sin `confirmed` el CRM solo dice cuál cita sería. Con él (el `id` y el
+        `startUtc` que devolvió) cancela esa, si sigue a esa hora. Se puede
+        repetir.
+        """
+        body: dict[str, Any] = {"conversationId": conversation_id}
+        if para_quien:
+            body["paraQuien"] = para_quien
+        if confirmed:
+            body["confirmed"] = confirmed
+        resp = await self._request("POST", "/api/bot/bookings/cancel", json=body)
+        if resp.status_code == 409:
+            raise _booking_conflict(resp)
+        if resp.status_code == 404 and not _agenda_apagada(resp):
+            raise CrmConflict("no_booking", _payload(resp))
+        if resp.status_code != 200:
+            raise CrmError(f"cancelar devolvió {resp.status_code}")
+        data: dict[str, Any] = resp.json()
+        return data
+
     async def post_typing(self, conversation_id: str) -> None:
         """Marca leído + "escribiendo…" (007). Best-effort: sin reintentos."""
         resp = await self._request(
