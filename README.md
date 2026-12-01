@@ -53,7 +53,9 @@ de un `BusinessProfile` que se resuelve en este orden (`app/profile.py`):
 1. **`GET /api/bot/profile` del CRM** — el agent profile + knowledge base que
    editas en la UI de Vocero (nombre del agente, tono, instrucciones, reglas
    de escalado, saludo, P/R aprobadas). Cache con TTL de 5 min: los cambios
-   llegan sin reiniciar el bot.
+   llegan sin reiniciar el bot. Si el CRM manda las P/R aparte (`faq`), la IA
+   solo reconoce cuál es y sale ese texto tal cual (`app/guardadas.py`); lo que
+   depende de la agenda sigue el turno normal.
 2. **Brief local** — un markdown libre apuntado por `BRIEF_PATH` (ver
    `examples/brief.example.md`), para correr sin CRM con perfil o en dev.
 3. **Perfil mínimo** — el agente se presenta y agenda, pero escala cualquier

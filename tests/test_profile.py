@@ -56,6 +56,23 @@ def test_profile_from_payload_tolerante_a_vacios():
     prof = profile_from_payload({}, default_name="Nea")
     assert prof.agent_name == "Nea"
     assert not prof.has_knowledge
+    assert prof.guardadas == ()
+
+
+def test_las_respuestas_guardadas_llegan_en_orden_y_sin_lo_que_venga_mal():
+    faq = [
+        {"question": " ¿Dan factura? ", "answer": "No damos factura.\n\nGracias."},
+        {"question": "¿Sin respuesta?", "answer": "  "},
+        {"question": None, "answer": "x"},
+        "basura",
+        {"question": "¿Hay wifi?", "answer": "Sí, tenemos wifi."},
+    ]
+    prof = profile_from_payload({**PAYLOAD, "faq": faq}, default_name="Nea")
+    assert prof.guardadas == (
+        ("¿Dan factura?", "No damos factura.\n\nGracias."),
+        ("¿Hay wifi?", "Sí, tenemos wifi."),
+    )
+    assert profile_from_payload({"faq": {"a": 1}}, default_name="Nea").guardadas == ()
 
 
 def test_kb_centinela_del_crm_no_cuenta_como_conocimiento():

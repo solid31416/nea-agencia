@@ -59,6 +59,10 @@ class BusinessProfile:
     # brief local): Nea usa `LLM_MODEL`.
     llm_path: str | None = None
     llm_model: str | None = None
+    # Barbería — las preguntas de Conocimiento con su respuesta, en el orden del
+    # CRM (app/guardadas.py). También vienen en `kb_text`. Un CRM anterior no
+    # las manda aparte: todo lo contesta el modelo, como siempre.
+    guardadas: tuple[tuple[str, str], ...] = ()
 
     def permite(self, clave: str) -> bool:
         """¿Está encendida esta herramienta? `escalar` siempre lo está: es la
@@ -94,8 +98,22 @@ def profile_from_payload(payload: dict[str, Any], default_name: str) -> Business
         resources=resources,
         role=str(prof.get("role") or "calificador"),
         tools=_herramientas(prof.get("tools")),
+        guardadas=_guardadas(payload.get("faq")),
         **_ia(payload.get("llm")),
     )
+
+
+def _guardadas(valor: Any) -> tuple[tuple[str, str], ...]:
+    """`[{question, answer}]` del CRM, sin lo que venga mal o vacío."""
+    out: list[tuple[str, str]] = []
+    for par in valor if isinstance(valor, list) else []:
+        pregunta = par.get("question") if isinstance(par, dict) else None
+        respuesta = par.get("answer") if isinstance(par, dict) else None
+        if not isinstance(pregunta, str) or not isinstance(respuesta, str):
+            continue
+        if pregunta.strip() and respuesta.strip():
+            out.append((pregunta.strip(), respuesta.strip()))
+    return tuple(out)
 
 
 def _ia(valor: Any) -> dict[str, str | None]:

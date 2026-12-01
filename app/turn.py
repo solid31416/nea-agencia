@@ -38,6 +38,7 @@ from app.cierres import todo_es_cierre
 from app.crm import CrmConflict, CrmError, CrmUnreachable
 from app.crm_brains import DESPACHO_SUPERADO
 from app.formato import a_whatsapp
+from app.guardadas import buscar_guardada
 from app.hostility import ALERT as HOSTILITY_ALERT, hostile_streak
 from app.candados import (
     MANIPULACION_ALERT,
@@ -589,11 +590,17 @@ async def _responder(
         **contesta,
     )
     # Barbería — si basta con los datos de su cita, salen sin el modelo.
-    directo = None
+    # Si es una duda con respuesta guardada, sale ese texto (app/guardadas.py).
+    directo = guardada = None
     if not (cerrar_sin_rumbo or streak >= 3 or image_uris or turno.atencion_humana):
         directo = _directo_de_la_agenda(ctx, context, runtime, inbound, recientes, contesta)
+        if directo is None:
+            guardada = await _respuesta_guardada(
+                ctx, context, profile, runtime, inbound, recientes, contesta
+            )
+    texto_fijo = directo or guardada
     try:
-        final_text = directo or await _tool_loop(ctx, messages, runtime)
+        final_text = texto_fijo or await _tool_loop(ctx, messages, runtime)
     except LlmExhausted as exc:
         if runtime.texto_cancelacion() is None:
             logger.error(
@@ -640,8 +647,9 @@ async def _responder(
         or _motivo_candado(final_text, conocido)
     )
     # Barbería — si hay que confirmar una cancelación o ya se hizo, el texto es
-    # fijo: no hay nada del modelo que corregir. Igual si ya salió de la agenda.
-    if motivo is not None and directo is None and runtime.texto_cancelacion() is None:
+    # fijo: no hay nada del modelo que corregir. Igual si ya salió de la agenda
+    # o es una respuesta guardada.
+    if motivo is not None and texto_fijo is None and runtime.texto_cancelacion() is None:
         logger.warning("turno %s: la respuesta no sirve (%s) — pido otra", crm_conv_id, motivo)
         if final_text and final_text.strip():
             messages.append({"role": "assistant", "content": final_text})
@@ -720,7 +728,7 @@ async def _responder(
     # cuando el lead tiene que contestar «sí».
     final_text = runtime.texto_cancelacion() or final_text
     if (
-        directo is None
+        texto_fijo is None
         and not runtime.booked
         and runtime.handoff_reason is None
         and runtime.texto_cancelacion() is None
@@ -1010,6 +1018,44 @@ def _lo_que_contesta(recientes: list[BotMessage]) -> dict[str, str | None]:
     }
 
 
+def _lo_que_dijo(recientes: list[BotMessage], contesta: dict[str, str | None]) -> str:
+    """Barbería — lo que el lead escribió desde la última respuesta de Nea."""
+    if contesta:
+        return contesta["respuesta"] or ""
+    return "\n".join(m.content for m in recientes if m.role == "user")
+
+
+async def _respuesta_guardada(
+    ctx: AppContext,
+    context: dict[str, Any],
+    profile: Any,
+    runtime: ToolRuntime,
+    inbound: list[InboundMessage],
+    recientes: list[BotMessage],
+    contesta: dict[str, str | None],
+) -> str | None:
+    """Barbería — el texto guardado que contesta esta duda, tal cual. O None."""
+    ultimo = contesta.get("ultimo_de_nea")
+    if any(m.type not in ("text", "button", "interactive", "audio") for m in inbound):
+        return None
+    if todo_es_cierre(((m.type, m.text) for m in inbound), ultimo):
+        return None
+    booking = context.get("booking")
+    texto = await buscar_guardada(
+        ctx.llm,
+        profile.guardadas,
+        _lo_que_dijo(recientes, contesta),
+        ultimo_de_nea=ultimo,
+        # Si el CRM no dice nada de citas, puede tener una.
+        tiene_cita=runtime.citas != []
+        or bool(isinstance(booking, dict) and booking.get("unresolved")),
+    )
+    # Si es lo último que se le dijo y vuelve a preguntar, no le sirvió.
+    if texto is None or (ultimo or "").strip() == a_whatsapp(texto).strip():
+        return None
+    return texto
+
+
 def _directo_de_la_agenda(
     ctx: AppContext,
     context: dict[str, Any],
@@ -1024,12 +1070,7 @@ def _directo_de_la_agenda(
     ultimo = contesta.get("ultimo_de_nea")
     if todo_es_cierre(((m.type, m.text) for m in inbound), ultimo):
         return None
-    dicho = (
-        contesta["respuesta"]
-        if contesta
-        else "\n".join(m.content for m in recientes if m.role == "user")
-    )
-    if not pide_ver_su_cita(dicho, ultimo):
+    if not pide_ver_su_cita(_lo_que_dijo(recientes, contesta), ultimo):
         return None
     if runtime.citas:
         return texto_de_citas(runtime.citas)
