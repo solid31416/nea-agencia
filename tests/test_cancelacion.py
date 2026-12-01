@@ -55,7 +55,7 @@ DEL_HIJO = {
 }
 PREGUNTA = (
     "¿Confirmas que cancele la cita de mañana martes, 1 de diciembre, 14:00 con "
-    "pichibarber? Responde «sí» para cancelarla."
+    "pichibarber? Responde «sí» para cancelarla. 📅"
 )
 
 
@@ -69,7 +69,11 @@ def _leida(cita: dict[str, Any]) -> dict[str, Any]:
 def test_la_pregunta_y_el_aviso_llevan_los_datos_de_la_agenda():
     assert texto_pregunta(_leida(SUYA)) == PREGUNTA
     assert "(para: hijo)?" in texto_pregunta(_leida(DEL_HIJO))
-    assert texto_cancelada(_leida(SUYA)) == f"Listo, quedó cancelada la cita de {SUYA['label']}."
+    assert texto_cancelada(_leida(SUYA)) == f"Listo, quedó cancelada la cita de {SUYA['label']}. 📅"
+
+
+def test_un_emoji_no_esconde_que_dice_cancelada():
+    assert _miente("Tu cita quedó cancelada 😊 ¿Te ayudo en algo más?", SUYA)
 
 
 def test_solo_vale_si_lo_ultimo_fue_la_pregunta_de_esa_cita():
@@ -359,8 +363,8 @@ async def test_con_el_si_cancela_esa_y_lo_dice_con_sus_datos():
     # Otro «sí» no puede apartar lo que se había ofrecido.
     assert await rt._ctx.store.get_offered_slots(rt._conv.id) == []
     assert rt.finalize_reply("lo que sea") == (
-        f"Listo, quedó cancelada la cita de {SUYA['label']}.\n\n"
-        "Si quieres apartar otra, dime qué día te acomoda."
+        f"Listo, quedó cancelada la cita de {SUYA['label']}. 📅\n\n"
+        "Si quieres apartar otra, dime qué día te acomoda. 💈"
     )
     # Repetirla en el mismo turno no cambia nada.
     assert (await rt.execute("cancel_booking", {}))["error"] == "sin_cita"
@@ -561,8 +565,8 @@ async def test_turnos_pide_cancelar_confirma_y_queda(monkeypatch):
     )
     enviados = [c.args[1] for c in ctx.crm.send_message.await_args_list]
     assert enviados == [
-        f"Listo, quedó cancelada la cita de {SUYA['label']}.\n\n"
-        "Si quieres apartar otra, dime qué día te acomoda."
+        f"Listo, quedó cancelada la cita de {SUYA['label']}. 📅\n\n"
+        "Si quieres apartar otra, dime qué día te acomoda. 💈"
     ]
     assert agenda.citas == []
     ctx.crm.post_handoff.assert_not_awaited()
@@ -639,7 +643,7 @@ async def test_turno_si_no_se_le_pregunto_no_le_ofrece_cancelar_la_que_queda(mon
         monkeypatch, _Agenda(SUYA), SUYA_CTX, lastClosed={**DEL_HIJO, "status": "cancelada"}
     )
     ctx.llm.replies = [LlmReply(content="Ya la cancelé."), LlmReply(content="Ya la cancelé 👍")]
-    assert await _di(ctx, "¿y la de mi hijo?") == [f"Tu cita está confirmada: {SUYA['label']}."]
+    assert await _di(ctx, "¿y la de mi hijo?") == [f"Tu cita está confirmada: {SUYA['label']}. 💈"]
 
 
 def test_el_prompt_separa_la_cancelada_de_la_que_sigue():
@@ -675,7 +679,7 @@ async def test_turno_hablar_de_la_que_ya_se_cancelo_no_se_corrige(monkeypatch):
     texto = "Sí, la cita de tu hijo de las 15:00 quedó cancelada. La tuya sigue en pie hoy a las 14:30."
     ctx.llm.replies = [LlmReply(content=texto)]
     assert await _di(ctx, "¿sí cancelaste la de mi hijo?") == [
-        f"Tu cita está confirmada: {HOY_1430['label']}.\n\n"
+        f"Tu cita está confirmada: {HOY_1430['label']}. 💈\n\n"
         "Sí, la cita de tu hijo de las 15:00 quedó cancelada."
     ]
     assert len(ctx.llm.calls) == 1

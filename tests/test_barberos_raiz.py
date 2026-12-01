@@ -151,7 +151,7 @@ async def test_aparta_con_el_elegido_sin_volver_a_consultar(escena):
     assert len(red.de("/api/bot/availability")) == 1
     esperado = f"{DIA}, 10:00 con Toño barber"
     assert r["label"] == esperado
-    assert rt.finalize_reply("x") == f"Listo, tu cita quedó confirmada para {esperado}."
+    assert rt.finalize_reply("x") == f"Listo, tu cita quedó confirmada para {esperado}. 🎉"
 
 
 async def test_mueve_la_cita_con_el_elegido(escena):

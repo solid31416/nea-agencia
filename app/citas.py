@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
-from app.candados import _oraciones, _plano, afirma_agendado, promete_traspaso
+from app.candados import EMOJI, _oraciones, _plano, afirma_agendado, promete_traspaso
 
 _DIAS = ("lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo")
 _MESES = (
@@ -68,15 +68,19 @@ def citas_para_llm(citas: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
 
 
 def texto_de_citas(citas: list[dict[str, Any]]) -> str:
-    """Las citas por venir del lead, con los datos del CRM y sin más."""
+    """Las citas por venir del lead, con los datos del CRM y sin más.
+
+    En los textos fijos el emoji va al final: `pide_ver_su_cita` y el CRM
+    reconocen algunos por cómo empiezan.
+    """
     if len(citas) == 1 and not citas[0]["para_quien"]:
-        return f"Tu cita está confirmada: {citas[0]['label']}."
-    return "\n".join(["Esto es lo que tengo en la agenda:", *_lista(citas)])
+        return f"Tu cita está confirmada: {citas[0]['label']}. 💈"
+    return "\n".join(["Esto es lo que tengo en la agenda: 📅", *_lista(citas)])
 
 
 def texto_para_elegir(citas: list[dict[str, Any]]) -> str:
     """Quiere mover o cancelar una y tiene varias."""
-    return "\n".join(["Tienes estas citas:", *_lista(citas), "", "¿De cuál me hablas?"])
+    return "\n".join(["Tienes estas citas: 📅", *_lista(citas), "", "¿De cuál me hablas? 😊"])
 
 
 def texto_sin_citas(cancelada: dict[str, Any] | None = None) -> str:
@@ -84,7 +88,7 @@ def texto_sin_citas(cancelada: dict[str, Any] | None = None) -> str:
     se_cancelo = f" La de {cancelada['label']} se canceló." if cancelada else ""
     return (
         f"No tienes ninguna cita por venir.{se_cancelo} "
-        "Si quieres apartar una, dime qué día te acomoda."
+        "Si quieres apartar una, dime qué día te acomoda. 💈"
     )
 
 
@@ -316,6 +320,7 @@ _NO_HAY_DE_OTRO = re.compile(
     r"(?:hij|espos|herman|papa|mama|amig|novi|niñ)"
 )
 _ORACION = re.compile(r"(?<=[.!?])\s+|\s+(?=¿)")
+_EMOJI_AL_FINAL = re.compile(rf"(?:\s*{EMOJI})+$")  # «¿Te late?😊» es una pregunta
 
 
 def con_datos_de_la_agenda(
@@ -383,7 +388,8 @@ def con_datos_de_la_agenda(
     for linea in texto.splitlines():
         quedan = []
         for oracion in _ORACION.split(linea.strip()):
-            plano = re.sub(r"\b([ap])\.?\s?m\b\.?", r"\1m", _plano(oracion)).strip()
+            plano = re.sub(r"\b([ap])\.?\s?m\b\.?", r"\1m", _plano(oracion))
+            plano = _EMOJI_AL_FINAL.sub("", plano).strip()
             if not plano:
                 continue
             if habla_de_su_cita(plano):

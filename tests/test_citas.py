@@ -202,7 +202,7 @@ def test_citas_del_contexto():
 
 def test_el_texto_fijo_dice_lo_de_la_agenda():
     una = citas_del_contexto(_contexto(MARTES_10))
-    assert texto_de_citas(una) == f"Tu cita está confirmada: {MARTES_10['label']}."
+    assert texto_de_citas(una) == f"Tu cita está confirmada: {MARTES_10['label']}. 💈"
     dos = texto_de_citas(citas_del_contexto(_contexto(HOY_1430, HIJO_1500)))
     assert HOY_1430["label"] in dos and f"{HIJO_1500['label']} (para: hijo)" in dos
 
@@ -374,7 +374,7 @@ async def test_al_mover_la_confirmacion_es_la_de_la_agenda(mesa):
     rt, args = await runtime(HOY_1430)
     await rt.execute("reschedule_session", args)
     assert rt.finalize_reply(INVENTADA) == (
-        "Listo, la cita quedó cambiada para mañana martes, 1 de diciembre, 10:00 con pichibarber."
+        "Listo, la cita quedó cambiada para mañana martes, 1 de diciembre, 10:00 con pichibarber. 🙌"
     )
 
 
@@ -444,7 +444,7 @@ async def test_turno_la_hora_inventada_se_corrige(monkeypatch):
     buena = "Sigue en pie: mañana martes, 1 de diciembre, 10:00 con pichibarber."
     ctx.llm.replies = [LlmReply(content=INVENTADA), LlmReply(content=buena)]
     # La hora ya está bien, pero igual sale la de la agenda.
-    assert await _di(ctx, "Sí, cámbiala") == [f"Tu cita está confirmada: {MARTES_10['label']}."]
+    assert await _di(ctx, "Sí, cámbiala") == [f"Tu cita está confirmada: {MARTES_10['label']}. 💈"]
     correccion = ctx.llm.calls[-1]["messages"][-1]["content"]
     assert MARTES_10["label"] in correccion and "no la agendaste" not in correccion
 
@@ -452,7 +452,7 @@ async def test_turno_la_hora_inventada_se_corrige(monkeypatch):
 async def test_turno_si_insiste_sale_la_de_la_agenda_sin_molestar_a_nadie(monkeypatch):
     ctx = _turno(monkeypatch, MARTES_10)
     ctx.llm.replies = [LlmReply(content=INVENTADA), LlmReply(content=INVENTADA + "!")]
-    assert await _di(ctx, "Sí, cámbiala") == [f"Tu cita está confirmada: {MARTES_10['label']}."]
+    assert await _di(ctx, "Sí, cámbiala") == [f"Tu cita está confirmada: {MARTES_10['label']}. 💈"]
     ctx.crm.post_handoff.assert_not_awaited()
 
 
@@ -460,7 +460,7 @@ async def test_turno_si_insiste_sale_la_de_la_agenda_sin_molestar_a_nadie(monkey
 async def test_turno_si_la_correccion_no_sirve_tampoco_se_queda_callada(monkeypatch, segunda):
     ctx = _turno(monkeypatch, MARTES_10)
     ctx.llm.replies = [LlmReply(content=INVENTADA), LlmReply(content=segunda)]
-    assert await _di(ctx, "Sí, cámbiala") == [f"Tu cita está confirmada: {MARTES_10['label']}."]
+    assert await _di(ctx, "Sí, cámbiala") == [f"Tu cita está confirmada: {MARTES_10['label']}. 💈"]
 
 
 async def test_turno_si_el_modelo_se_cae_al_corregir_sale_la_de_la_agenda(monkeypatch):
@@ -468,7 +468,7 @@ async def test_turno_si_el_modelo_se_cae_al_corregir_sale_la_de_la_agenda(monkey
     ctx.llm.complete = AsyncMock(
         side_effect=[LlmReply(content=INVENTADA), LlmExhausted("caído")]
     )
-    assert await _di(ctx, "Sí, cámbiala") == [f"Tu cita está confirmada: {MARTES_10['label']}."]
+    assert await _di(ctx, "Sí, cámbiala") == [f"Tu cita está confirmada: {MARTES_10['label']}. 💈"]
     ctx.crm.post_handoff.assert_not_awaited()
 
 
@@ -477,7 +477,7 @@ async def test_turno_decir_que_su_cita_esta_confirmada_es_cierto_y_no_se_corrige
     ctx = _turno(monkeypatch, HOY_1430)
     texto = "Tu cita ya está confirmada: hoy lunes 30 de noviembre, 14:30 con pichibarber."
     ctx.llm.replies = [LlmReply(content=texto)]
-    assert await _di(ctx, "Sí, apártala") == [f"Tu cita está confirmada: {HOY_1430['label']}."]
+    assert await _di(ctx, "Sí, apártala") == [f"Tu cita está confirmada: {HOY_1430['label']}. 💈"]
     assert len(ctx.llm.calls) == 1
 
 
@@ -501,7 +501,7 @@ async def test_turno_un_segundo_si_no_aparta_otra(monkeypatch):
         ),
         LlmReply(content=texto),
     ]
-    assert await _di(ctx, "Sí, apártala") == [f"Tu cita está confirmada: {HOY_1430['label']}."]
+    assert await _di(ctx, "Sí, apártala") == [f"Tu cita está confirmada: {HOY_1430['label']}. 💈"]
     ctx.crm.create_booking.assert_not_awaited()
 
 
@@ -518,9 +518,9 @@ async def test_turno_sin_citas_sigue_sin_poder_inventar_una(monkeypatch):
 
 # --- Los datos los pone la agenda ---------------------------------------------
 
-QUEDO = f"Listo, tu cita quedó confirmada para {MARTES_10['label']}."
-SE_MOVIO = f"Listo, la cita quedó cambiada para {MARTES_10['label']}."
-FIJO = f"Tu cita está confirmada: {MARTES_10['label']}."
+QUEDO = f"Listo, tu cita quedó confirmada para {MARTES_10['label']}. 🎉"
+SE_MOVIO = f"Listo, la cita quedó cambiada para {MARTES_10['label']}. 🙌"
+FIJO = f"Tu cita está confirmada: {MARTES_10['label']}. 💈"
 # Laboratorio, 30 nov 2026: el lead solo dijo «Sí, apártala». No había tal cita.
 DEL_LABORATORIO = (
     "Perfecto, ya está apartada: corte mañana martes 1 de diciembre, 10:00 con "

@@ -20,6 +20,8 @@ PROMESAS = [
     "¡Va! Le aviso al equipo para que te mande los datos de la cuenta por aquí, en un momento te escriben 👾",
     "Ya se las paso al equipo para que te confirme si funcionan como diseño de vinil.",
     "Eso no lo manejo de fábrica: déjame pasarte con una persona.",
+    "Te paso con el equipo 🙌 ¿Te ayudo en algo más?",
+    "Claro 😊 Sí, le paso tu duda al equipo.",
 ]
 
 # Ofertas, condiciones o descripciones del proceso: NO son promesas.
@@ -30,6 +32,9 @@ NO_PROMESAS = [
     "Aquí la compras: https://remiarcade.com.mx/checkout/nova-arcade-twin, o por transferencia a $3,699 (el equipo te manda los datos por aquí) 🕹️",
     "¿Te late que te pase con el equipo para confirmarlo?",
     "Si quieres, te paso esos 4 al equipo para que te los confirme.",
+    # Laboratorio de la barbería, 1 dic 2026: el emoji hace de punto.
+    "Eso no lo tengo a la mano, no quiero inventarte nada 😅 Si quieres, le paso la duda al equipo y te confirmo.",
+    "No tengo ese dato. 😅 Si quieres, le paso la duda al equipo.",
     "¡Buena elección! Mortal Kombat 1, 2 y 3 vienen incluidos 👾 ¿Va para tu casa o es regalo?",
     "",
     None,
@@ -49,7 +54,9 @@ def test_no_es_promesa(texto):
 def test_afirma_agendado():
     assert afirma_agendado("¡Listo! Tu cita quedó agendada para el martes a las 10.")
     assert afirma_agendado("Ya te agendé, te llega la confirmación.")
+    assert afirma_agendado("Tu cita quedó agendada 🎉 ¿Te ayudo en algo más?")
     assert not afirma_agendado("¿Te agendo el martes a las 10?")
+    assert not afirma_agendado("¿Tu cita quedó agendada 😊 si no te equivocas?")
     assert not afirma_agendado("Tengo el martes a las 10 o el miércoles a las 5. ¿Cuál prefieres?")
 
 

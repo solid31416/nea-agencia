@@ -33,8 +33,24 @@ def _plano(texto: str) -> str:
     return unicodedata.normalize("NFC", sin)
 
 
+EMOJI = r"[\u2300-\u23ff\u2600-\u27bf\u2b00-\u2bff\U0001f000-\U0001faff\ufe0f\u200d]"
+# Barbería — sin punto, un emoji también separa: «…no lo tengo 😅 Si quieres, le
+# paso la duda al equipo» es una oferta, y «quedó agendada 🎉 ¿Algo más?» no es
+# solo una pregunta. «En cuanto…» no está: ahí sí suele haber una promesa.
+_EMOJI_DE_PUNTO = re.compile(
+    rf"{EMOJI}+\s*(?=¿|(?:si(?!\s*,)|quieres que|te gustaria|prefieres|puedo|podria|te late)\b)"
+)
+
+
+def _con_punto(m: re.Match[str]) -> str:
+    antes = m.string[: m.start()]
+    en_pregunta = antes.rfind("¿") > antes.rfind("?")
+    return m[0] if en_pregunta else f"{m[0]}. "
+
+
 def _oraciones(texto: str) -> list[str]:
     """Parte en oraciones conservando el signo final (la pregunta importa)."""
+    texto = _EMOJI_DE_PUNTO.sub(_con_punto, texto)
     return [o.strip() for o in re.findall(r"[^.!?\n]+[.!?]*", texto) if o.strip()]
 
 

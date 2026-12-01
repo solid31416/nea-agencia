@@ -118,7 +118,7 @@ async def test_reservar_con_un_meet_confirma_con_el_enlace_neutro(runtime_y_ctx,
     )
     assert result["ok"] is True
     assert runtime.finalize_reply("¡Listo!") == (
-        "Listo, tu cita quedó confirmada para lunes 20 de julio, 10:00 am.\n\n"
+        "Listo, tu cita quedó confirmada para lunes 20 de julio, 10:00 am. 🎉\n\n"
         "Enlace de la reunión: https://meet.google.com/abc"
     )
 

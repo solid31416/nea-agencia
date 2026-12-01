@@ -31,11 +31,12 @@ def _cual(cita: dict[str, Any]) -> str:
 
 
 def texto_pregunta(cita: dict[str, Any]) -> str:
-    return f"{_PREGUNTA}{_cual(cita)}? Responde «sí» para cancelarla."
+    # Sin 👍 ni ✅: en la respuesta del cliente son un «sí».
+    return f"{_PREGUNTA}{_cual(cita)}? Responde «sí» para cancelarla. 📅"
 
 
 def texto_cancelada(cita: dict[str, Any]) -> str:
-    return f"Listo, quedó cancelada la cita de {_cual(cita)}."
+    return f"Listo, quedó cancelada la cita de {_cual(cita)}. 📅"
 
 
 def ya_se_pregunto(ultimo: str | None, cita: dict[str, Any]) -> bool:

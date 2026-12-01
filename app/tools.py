@@ -1388,7 +1388,7 @@ class ToolRuntime:
         if self.por_cancelar and self.handoff_reason is None:
             partes.append(texto_pregunta(self.por_cancelar))
         elif self.cancelada and not self.booked and self.handoff_reason is None:
-            partes.append("Si quieres apartar otra, dime qué día te acomoda.")
+            partes.append("Si quieres apartar otra, dime qué día te acomoda. 💈")
         return "\n\n".join(partes) or None
 
     def _confirmacion_fija(self, text: str) -> str:
@@ -1397,14 +1397,14 @@ class ToolRuntime:
         if movida and not data:
             # Barbería — al mover, igual que al apartar: la hora es la de la
             # agenda. «La cita» y no «tu cita»: puede ser la de su hijo.
-            partes = [f"Listo, la cita quedó cambiada para {movida['label']}."]
+            partes = [f"Listo, la cita quedó cambiada para {movida['label']}. 🙌"]
             if movida["meeting_url"]:
                 partes.append(f"Enlace de la reunión: {movida['meeting_url']}")
             return "\n\n".join(partes)
         if not data:
             return text
         label = data.get("label") or "el horario acordado"
-        parts = [f"Listo, tu cita quedó confirmada para {label}."]
+        parts = [f"Listo, tu cita quedó confirmada para {label}. 🎉"]
         if data.get("meeting_url"):
             parts.append(f"Enlace de la reunión: {data['meeting_url']}")
         elif data.get("link_pending"):
@@ -1412,7 +1412,7 @@ class ToolRuntime:
         if data.get("reminder_consent"):
             parts.append("También quedaron activados los recordatorios que autorizaste.")
         if movida:
-            parts.append(f"Y la otra cita quedó cambiada para {movida['label']}.")
+            parts.append(f"Y la otra cita quedó cambiada para {movida['label']}. 🙌")
         return "\n\n".join(parts)
 
     async def _reschedule_session(self, args: dict[str, Any]) -> dict[str, Any]:
