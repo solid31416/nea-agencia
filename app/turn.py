@@ -24,7 +24,15 @@ from app.cancelacion import (
     pregunta_vigente,
     texto_pregunta,
 )
-from app.citas import cita_equivocada, citas_del_contexto, texto_de_citas
+from app.citas import (
+    cita_equivocada,
+    citas_del_contexto,
+    con_datos_de_la_agenda,
+    pide_ver_su_cita,
+    texto_de_citas,
+    texto_para_elegir,
+    texto_sin_citas,
+)
 from app.config import canonical_identity
 from app.cierres import todo_es_cierre
 from app.crm import CrmConflict, CrmError, CrmUnreachable
@@ -565,6 +573,7 @@ async def _responder(
         messages.append({"role": "system", "content": MANIPULACION_ALERT})
 
     # --- LLM con tools ----------------------------------------------------
+    contesta = _lo_que_contesta(recientes)
     runtime = ToolRuntime(
         ctx,
         conv,
@@ -577,10 +586,14 @@ async def _responder(
         fuentes=fuentes_del_contexto(context),
         citas=citas_del_contexto(context),
         puede_cancelar=cancelar,
-        **_lo_que_contesta(recientes),
+        **contesta,
     )
+    # Barbería — si basta con los datos de su cita, salen sin el modelo.
+    directo = None
+    if not (cerrar_sin_rumbo or streak >= 3 or image_uris or turno.atencion_humana):
+        directo = _directo_de_la_agenda(ctx, context, runtime, inbound, recientes, contesta)
     try:
-        final_text = await _tool_loop(ctx, messages, runtime)
+        final_text = directo or await _tool_loop(ctx, messages, runtime)
     except LlmExhausted as exc:
         if runtime.texto_cancelacion() is None:
             logger.error(
@@ -627,8 +640,8 @@ async def _responder(
         or _motivo_candado(final_text, conocido)
     )
     # Barbería — si hay que confirmar una cancelación o ya se hizo, el texto es
-    # fijo: no hay nada del modelo que corregir.
-    if motivo is not None and runtime.texto_cancelacion() is None:
+    # fijo: no hay nada del modelo que corregir. Igual si ya salió de la agenda.
+    if motivo is not None and directo is None and runtime.texto_cancelacion() is None:
         logger.warning("turno %s: la respuesta no sirve (%s) — pido otra", crm_conv_id, motivo)
         if final_text and final_text.strip():
             messages.append({"role": "assistant", "content": final_text})
@@ -706,6 +719,14 @@ async def _responder(
     # promesas: un «le aviso al equipo» que no va a salir no pausa la IA justo
     # cuando el lead tiene que contestar «sí».
     final_text = runtime.texto_cancelacion() or final_text
+    if (
+        directo is None
+        and not runtime.booked
+        and runtime.handoff_reason is None
+        and runtime.texto_cancelacion() is None
+    ):
+        ofrecidos = await ctx.store.get_offered_slots(conv.id)
+        final_text = _con_la_agenda(final_text, runtime, tz, bool(ofrecidos))
 
     # Backstop determinista: al tercer strike el handoff SUCEDE, lo haya
     # llamado el modelo o no (la regla de negocio no depende de su humor).
@@ -772,6 +793,7 @@ async def _responder(
         or runtime.booked
         or runtime.routed_out
         or runtime.texto_cancelacion() is not None
+        or (directo is not None and runtime.citas)
     ):
         updates["phase"] = "cerrada"
         updates["followup_due_at"] = None
@@ -986,6 +1008,50 @@ def _lo_que_contesta(recientes: list[BotMessage]) -> dict[str, str | None]:
         "ultimo_de_nea": pregunta_vigente(nea.content, nea.created_at, utcnow()),
         "respuesta": "\n".join(m.content for m in recientes[i + 1 :] if m.role == "user"),
     }
+
+
+def _directo_de_la_agenda(
+    ctx: AppContext,
+    context: dict[str, Any],
+    runtime: ToolRuntime,
+    inbound: list[InboundMessage],
+    recientes: list[BotMessage],
+    contesta: dict[str, str | None],
+) -> str | None:
+    """Barbería — la respuesta, si solo hace falta decirle su cita. O None."""
+    if runtime.citas is None or not ctx.agenda_enabled:
+        return None
+    ultimo = contesta.get("ultimo_de_nea")
+    if todo_es_cierre(((m.type, m.text) for m in inbound), ultimo):
+        return None
+    dicho = (
+        contesta["respuesta"]
+        if contesta
+        else "\n".join(m.content for m in recientes if m.role == "user")
+    )
+    if not pide_ver_su_cita(dicho, ultimo):
+        return None
+    if runtime.citas:
+        return texto_de_citas(runtime.citas)
+    booking = context.get("booking")
+    if isinstance(booking, dict) and booking.get("unresolved"):
+        return None  # en curso o sin cerrar: el contexto del modelo lo explica
+    return texto_sin_citas(cita_cancelada(context))
+
+
+def _con_la_agenda(
+    texto: str | None, runtime: ToolRuntime, tz: ZoneInfo, hay_oferta: bool
+) -> str | None:
+    """Barbería — lo que se diga de citas ya apartadas sale del CRM."""
+    if not texto or not texto.strip() or not runtime.citas:
+        return texto
+    if runtime.falta_elegir and len(runtime.citas) > 1:
+        return texto_para_elegir(runtime.citas)
+    if runtime.proposed or (hay_oferta and "?" in texto):
+        return texto  # está eligiendo horario: no se le borran las opciones
+    return con_datos_de_la_agenda(
+        texto, runtime.citas, profesionales=runtime.profesionales, tz=tz
+    )
 
 
 def _motivo_cita(

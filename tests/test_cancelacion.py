@@ -674,7 +674,10 @@ async def test_turno_hablar_de_la_que_ya_se_cancelo_no_se_corrige(monkeypatch):
     )
     texto = "Sí, la cita de tu hijo de las 15:00 quedó cancelada. La tuya sigue en pie hoy a las 14:30."
     ctx.llm.replies = [LlmReply(content=texto)]
-    assert await _di(ctx, "¿sí cancelaste la de mi hijo?") == [texto]
+    assert await _di(ctx, "¿sí cancelaste la de mi hijo?") == [
+        f"Tu cita está confirmada: {HOY_1430['label']}.\n\n"
+        "Sí, la cita de tu hijo de las 15:00 quedó cancelada."
+    ]
     assert len(ctx.llm.calls) == 1
 
 

@@ -1,4 +1,19 @@
 # Nea — agente de agendamiento para WhatsApp
+
+# Barbería — las pruebas corren en el build (Easypanel), no en la PC de nadie.
+# Si una falla, no hay imagen nueva y sigue la versión anterior. Nada de esta
+# etapa llega a la imagen final, salvo el archivo vacío que la hace correr.
+FROM python:3.11-slim AS pruebas
+ENV PYTHONDONTWRITEBYTECODE=1
+WORKDIR /prueba
+COPY requirements.txt requirements-dev.txt ./
+RUN pip install --no-cache-dir -r requirements-dev.txt
+COPY pyproject.toml ./
+COPY app ./app
+COPY migrations ./migrations
+COPY tests ./tests
+RUN python -m pytest -q --tb=short -p no:cacheprovider && touch /pasaron
+
 FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -12,6 +27,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY migrations ./migrations
 COPY scripts/live-security-test.py ./scripts/live-security-test.py
+COPY --from=pruebas /pasaron /tmp/pasaron
 
 RUN groupadd --gid 10001 nea && useradd --uid 10001 --gid nea --no-create-home --shell /usr/sbin/nologin nea
 USER 10001:10001

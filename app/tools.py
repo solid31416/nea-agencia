@@ -765,6 +765,8 @@ class ToolRuntime:
         self._respuesta = respuesta
         self.por_cancelar: dict[str, Any] | None = None
         self.cancelada: dict[str, Any] | None = None
+        # Barbería — tiene varias y no se sabe cuál quiere mover o cancelar.
+        self.falta_elegir = False
         # Barbería — las citas por venir del lead según el CRM (app/citas.py).
         # None ⇒ no se sabe, y las citas se tratan como siempre. El contexto
         # de cloud solo trae la próxima: no sirve para comparar.
@@ -1162,6 +1164,7 @@ class ToolRuntime:
 
     async def _conflicto_de_cita(self, exc: CrmConflict) -> dict[str, Any] | None:
         """El 409 que protege las citas del lead; None si es otro."""
+        self.falta_elegir = exc.code == "which_booking"
         if exc.code in ("already_booked", "which_booking"):
             citas = citas_del_crm(exc.payload.get("bookings"))
             # El contexto de este turno puede ser de antes de la cita (una
@@ -1413,6 +1416,7 @@ class ToolRuntime:
         return "\n\n".join(parts)
 
     async def _reschedule_session(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.falta_elegir = False
         chosen, error = await self._resolve_offered(args, "reschedule_session")
         if error is not None or chosen is None:
             return error or {"ok": False, "error": "slot_no_ofrecido"}
@@ -1482,6 +1486,7 @@ class ToolRuntime:
         El modelo no decide si hubo confirmación. Llamarla dos veces en el
         mismo turno no cancela: lo último que leyó el lead sigue siendo igual.
         """
+        self.falta_elegir = False
         try:
             propuesta = await self._ctx.crm.cancel_own_booking(
                 self._crm_conv_id, **self._para_quien(args)

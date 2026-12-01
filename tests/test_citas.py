@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
@@ -20,7 +21,15 @@ import httpx
 import pytest
 
 from app import turn
-from app.citas import cita_equivocada, citas_del_contexto, texto_de_citas
+from app.citas import (
+    cita_equivocada,
+    citas_del_contexto,
+    con_datos_de_la_agenda,
+    pide_ver_su_cita,
+    texto_de_citas,
+    texto_para_elegir,
+    texto_sin_citas,
+)
 from app.crm import CrmClient
 from app.crm_brains import BrainsCrmClient
 from app.dispatch import _procesar
@@ -434,7 +443,8 @@ async def test_turno_la_hora_inventada_se_corrige(monkeypatch):
     ctx = _turno(monkeypatch, MARTES_10)
     buena = "Sigue en pie: mañana martes, 1 de diciembre, 10:00 con pichibarber."
     ctx.llm.replies = [LlmReply(content=INVENTADA), LlmReply(content=buena)]
-    assert await _di(ctx, "Sí, cámbiala") == [buena]
+    # La hora ya está bien, pero igual sale la de la agenda.
+    assert await _di(ctx, "Sí, cámbiala") == [f"Tu cita está confirmada: {MARTES_10['label']}."]
     correccion = ctx.llm.calls[-1]["messages"][-1]["content"]
     assert MARTES_10["label"] in correccion and "no la agendaste" not in correccion
 
@@ -467,7 +477,7 @@ async def test_turno_decir_que_su_cita_esta_confirmada_es_cierto_y_no_se_corrige
     ctx = _turno(monkeypatch, HOY_1430)
     texto = "Tu cita ya está confirmada: hoy lunes 30 de noviembre, 14:30 con pichibarber."
     ctx.llm.replies = [LlmReply(content=texto)]
-    assert await _di(ctx, "Sí, apártala") == [texto]
+    assert await _di(ctx, "Sí, apártala") == [f"Tu cita está confirmada: {HOY_1430['label']}."]
     assert len(ctx.llm.calls) == 1
 
 
@@ -491,7 +501,7 @@ async def test_turno_un_segundo_si_no_aparta_otra(monkeypatch):
         ),
         LlmReply(content=texto),
     ]
-    assert await _di(ctx, "Sí, apártala") == [texto]
+    assert await _di(ctx, "Sí, apártala") == [f"Tu cita está confirmada: {HOY_1430['label']}."]
     ctx.crm.create_booking.assert_not_awaited()
 
 
@@ -504,3 +514,179 @@ async def test_turno_sin_citas_sigue_sin_poder_inventar_una(monkeypatch):
     assert await _di(ctx, "quiero una cita") == [ACUSE_TRASPASO]
     assert "no la agendaste" in ctx.llm.calls[-1]["messages"][-1]["content"]
     ctx.crm.post_handoff.assert_awaited_once_with(CRM_CONV_ID, "sin_respuesta")
+
+
+# --- Los datos los pone la agenda ---------------------------------------------
+
+QUEDO = f"Listo, tu cita quedó confirmada para {MARTES_10['label']}."
+SE_MOVIO = f"Listo, la cita quedó cambiada para {MARTES_10['label']}."
+FIJO = f"Tu cita está confirmada: {MARTES_10['label']}."
+# Laboratorio, 30 nov 2026: el lead solo dijo «Sí, apártala». No había tal cita.
+DEL_LABORATORIO = (
+    "Perfecto, ya está apartada: corte mañana martes 1 de diciembre, 10:00 con "
+    "pichibarber. \n\nUn detalle: tienes otra cita el mismo día y hora para tu hijo "
+    "con pichibarber. ¿Quieres que tu corte sea a la misma hora (atiende a los dos "
+    "seguido) o prefieres mover una para que no se traslapen?"
+)
+
+
+@pytest.mark.parametrize(
+    "texto, ultimo",
+    [
+        ("¿Cuál es mi cita?", None),
+        ("Hola, ¿a qué hora es mi cita?", None),
+        ("Hola\n¿cuándo tengo cita?", None),
+        ("me recuerdas a qué hora y con quién es mi cita por favor", None),
+        ("¿Tengo alguna cita agendada?", None),
+        ("¿Mi cita sigue en pie?", None),
+        ("Sí, apártala", QUEDO),
+        ("Sí", QUEDO),
+        ("Sí, cámbiala", SE_MOVIO),
+    ],
+)
+def test_lo_que_se_contesta_solo_con_la_agenda(texto, ultimo):
+    assert pide_ver_su_cita(texto, ultimo)
+
+
+@pytest.mark.parametrize(
+    "texto, ultimo",
+    [
+        ("Sí, apártala", None),
+        ("Sí", "¿Te la aparto a las 10:00?"),
+        ("Sí", "¿Confirmas que cancele la cita de mañana? Responde «sí» para cancelarla."),
+        ("Sí, y otra para mi hijo", QUEDO),
+        ("Sí, cámbiala", QUEDO),
+        ("No", QUEDO),
+        ("¿Cuál es mi cita y cuánto cuesta?", None),
+        ("Quiero una cita", None),
+        ("Cancela mi cita", None),
+        ("¿A qué hora abren?", None),
+        ("", QUEDO),
+        (None, None),
+    ],
+)
+def test_lo_demas_lo_contesta_el_modelo(texto, ultimo):
+    assert not pide_ver_su_cita(texto, ultimo)
+
+
+def _puesta(texto: str, *citas: dict[str, Any]) -> str:
+    contexto = _contexto(*citas)
+    return con_datos_de_la_agenda(
+        texto,
+        citas_del_contexto(contexto) or [],
+        profesionales=profesionales_del_contexto(contexto),
+        tz=TZ,
+    )
+
+
+@pytest.mark.parametrize(
+    "texto, sale",
+    [
+        (DEL_LABORATORIO, FIJO),
+        ("Mañana a las 10:00 con pichibarber 💈", FIJO),
+        ("Tu cita es mañana con pichibarber.", FIJO),
+        ("No tienes ninguna cita.", FIJO),
+        ("¡Claro! Nos vemos mañana a las 10 a.m. con pichibarber.", FIJO),
+        (
+            "El corte cuesta $200. Tu cita sigue en pie mañana a las 10:00.",
+            f"{FIJO}\n\nEl corte cuesta $200.",
+        ),
+        (
+            "Claro, tienes cita mañana a las 10:00 con pichibarber. ¿Para qué día la cambio?",
+            f"{FIJO}\n\n¿Para qué día la cambio?",
+        ),
+        (
+            "Tu cita es mañana a las 10:00 💈 ¿Te ayudo en algo más?",
+            f"{FIJO}\n\n¿Te ayudo en algo más?",
+        ),
+        (
+            "Tu cita sigue en pie. Te paso con el equipo para lo de mañana.",
+            f"{FIJO}\n\nTe paso con el equipo para lo de mañana.",
+        ),
+    ],
+)
+def test_lo_que_dice_de_su_cita_sale_de_la_agenda(texto, sale):
+    assert _puesta(texto, MARTES_10) == sale
+
+
+@pytest.mark.parametrize(
+    "texto",
+    [
+        FIJO,
+        "El corte cuesta $200 y dura 30 minutos.",
+        "Abrimos de 10:00 a 20:00, de lunes a sábado.",
+        "Mañana hay lugar a las 10:00 con Toño.",
+        "Para cambiar tu cita, dime qué día te acomoda.",
+        "Tienes que avisar con 2 horas si quieres cancelar.",
+        "Veo que quieres cambiar tu cita, dime el día.",
+        "No tengo registrado ese dato.",
+        "No tienes cita para tu hijo. ¿Le aparto una?",
+        "¿Te aparto una cita?",
+    ],
+)
+def test_lo_que_no_es_su_cita_se_queda_igual(texto):
+    assert _puesta(texto, MARTES_10) == texto
+
+
+def test_con_dos_citas_salen_las_dos():
+    dos = texto_de_citas(citas_del_contexto(_contexto(HOY_1430, HIJO_1500)))
+    assert _puesta("Tú a las 14:30 y tu hijo a las 15:00.", HOY_1430, HIJO_1500) == dos
+
+
+def test_al_elegir_horario_o_cita():
+    citas = citas_del_contexto(_contexto(HOY_1430, HIJO_1500))
+    rt = SimpleNamespace(citas=citas, falta_elegir=True, proposed=False, profesionales=[])
+    elegir = turn._con_la_agenda("¿La tuya de las 9:00?", rt, TZ, False)
+    assert elegir == texto_para_elegir(citas)
+    assert HOY_1430["label"] in elegir and f"{HIJO_1500['label']} (para: hijo)" in elegir
+
+    rt.falta_elegir = False
+    opciones = "Tu cita sigue en pie. Para él tengo:\n- 14:30 con Toño\n¿Cuál te acomoda?"
+    assert turn._con_la_agenda(opciones, rt, TZ, True) == opciones
+    rt.proposed = True
+    assert turn._con_la_agenda(opciones, rt, TZ, False) == opciones
+
+
+async def test_si_no_sabe_cual_pregunta_hasta_que_se_aclare(mesa):
+    red, runtime = mesa
+    red.respuesta = _conflicto("which_booking", HOY_1430, HIJO_1500)
+    rt, args = await runtime(HOY_1430, HIJO_1500)
+    await rt.execute("reschedule_session", args)
+    assert rt.falta_elegir
+    red.respuesta = None
+    await rt.execute("reschedule_session", {**args, "para_quien": "hijo"})
+    assert not rt.falta_elegir
+
+
+async def test_turno_cual_es_mi_cita_no_usa_el_modelo(monkeypatch):
+    ctx = _turno(monkeypatch, MARTES_10)
+    assert await _di(ctx, "¿Cuál es mi cita?") == [FIJO]
+    assert ctx.llm.calls == []
+    ctx.crm.post_handoff.assert_not_awaited()
+
+
+async def test_turno_sin_citas_lo_dice(monkeypatch):
+    ctx = _turno(monkeypatch)
+    assert await _di(ctx, "¿Tengo cita?") == [texto_sin_citas()]
+    assert ctx.llm.calls == []
+
+
+async def test_turno_un_si_despues_de_apartar_no_usa_el_modelo(monkeypatch):
+    ctx = _turno(monkeypatch, MARTES_10)
+    conv = await ctx.store.get_or_create_conversation(IDENTITY)
+    await ctx.store.add_message(conv.id, "assistant", QUEDO)
+    ctx.store.messages[-1].created_at = AHORA
+    ctx.llm.replies = [LlmReply(content=DEL_LABORATORIO)]
+    assert await _di(ctx, "Sí, apártala") == [FIJO]
+    assert ctx.llm.calls == []
+
+
+async def test_turno_una_cita_que_no_existe_no_le_llega(monkeypatch):
+    ctx = _turno(monkeypatch, MARTES_10)
+    ctx.llm.replies = [LlmReply(content=DEL_LABORATORIO)]
+    assert await _di(ctx, "¿entonces todo bien?") == [FIJO]
+
+
+def test_sin_citas_dice_si_la_ultima_se_cancelo():
+    [cancelada] = citas_del_contexto(_contexto(MARTES_10))
+    assert f"La de {MARTES_10['label']} se canceló." in texto_sin_citas(cancelada)
