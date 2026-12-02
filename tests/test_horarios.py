@@ -93,6 +93,14 @@ def test_cada_barbero_sale_con_todas_sus_horas():
     )
 
 
+def test_la_hora_sale_como_la_manda_el_crm():
+    """En 12 h desde dic 2026; un CRM de antes la manda en 24 h."""
+    texto = _texto(_libre("2:30 pm", "Ana", "Luis"), _libre("3:00 pm", "Ana"))
+    assert "- Con Ana: 2:30 pm, 3:00 pm\n" in texto
+    assert "- Con Luis: 2:30 pm\n" in texto
+    assert "14:30" not in texto
+
+
 def test_los_que_tienen_las_mismas_horas_van_juntos():
     texto = _texto(_libre("15:00", "Ana", "Luis", "Toño"), _libre("15:30", "Toño", "Ana", "Luis"))
     assert "- Con Ana, Luis o Toño: 15:00, 15:30\n" in texto

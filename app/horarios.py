@@ -46,8 +46,9 @@ _PREGUNTA_POR_HOY = re.compile(
     rf"{_SALUDO}(?:{_HOY} {_PUEDO_IR}|{_PUEDO_IR} {_HOY})(?: (?:por favor|porfa|porfavor|gracias))*"
 )
 
-# La etiqueta de Nea: «hoy martes, 1 de diciembre, 14:00 con Toño barber».
-_HORA_Y_QUIEN = re.compile(r".+, (\d{1,2}:\d{2})(?: con (\S.*))?")
+# La etiqueta de Nea: «hoy martes, 1 de diciembre, 2:00 pm con Toño barber».
+# Desde dic 2026 el CRM manda la hora en 12 h; un CRM de antes, en 24 h.
+_HORA_Y_QUIEN = re.compile(r".+, (\d{1,2}:\d{2}(?: [ap]m)?)(?: con (\S.*))?")
 
 
 def pregunta_si_hay_lugar_hoy(texto: str | None, ultimo_de_nea: str | None = None) -> bool:
