@@ -55,8 +55,9 @@ de un `BusinessProfile` que se resuelve en este orden (`app/profile.py`):
    de escalado, saludo, P/R aprobadas). Cache con TTL de 5 min: los cambios
    llegan sin reiniciar el bot. Si el CRM manda las P/R aparte (`faq`), la IA
    solo reconoce cuál es y sale ese texto tal cual (`app/guardadas.py`); lo que
-   depende de la agenda sigue el turno normal, menos «¿Puedo ir hoy?» y
-   preguntas parecidas: esas muestran los horarios libres sin pasar por la IA
+   depende de la agenda sigue el turno normal, menos «¿Puedo ir hoy?», «Quiero
+   un corte mañana, ¿qué horarios tienes?» y preguntas parecidas: esas muestran
+   los horarios libres de ese día sin pasar por la IA
    (`app/horarios.py`).
 2. **Brief local** — un markdown libre apuntado por `BRIEF_PATH` (ver
    `examples/brief.example.md`), para correr sin CRM con perfil o en dev.

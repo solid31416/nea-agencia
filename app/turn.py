@@ -39,7 +39,7 @@ from app.crm import CrmConflict, CrmError, CrmUnreachable
 from app.crm_brains import DESPACHO_SUPERADO
 from app.formato import a_whatsapp
 from app.guardadas import buscar_guardada
-from app.horarios import pregunta_si_hay_lugar_hoy, texto_de_hoy
+from app.horarios import dia_que_pregunta, fecha_pedida, texto_del_dia
 from app.hostility import ALERT as HOSTILITY_ALERT, hostile_streak
 from app.candados import (
     MANIPULACION_ALERT,
@@ -590,14 +590,14 @@ async def _responder(
         puede_cancelar=cancelar,
         **contesta,
     )
-    # Barbería — si basta con los datos de su cita, o con los horarios de hoy,
+    # Barbería — si basta con los datos de su cita, o con los horarios de un día,
     # salen de la agenda sin el modelo. Si es una duda con respuesta guardada,
     # sale ese texto (app/guardadas.py).
     directo = guardada = None
     if not (cerrar_sin_rumbo or streak >= 3 or image_uris or turno.atencion_humana):
         directo = _directo_de_la_agenda(
             ctx, context, runtime, inbound, recientes, contesta
-        ) or await _horarios_de_hoy(ctx, context, runtime, inbound, recientes, contesta, tz)
+        ) or await _horarios_del_dia(ctx, context, runtime, inbound, recientes, contesta, tz)
         if directo is None:
             guardada = await _respuesta_guardada(
                 ctx, context, profile, runtime, inbound, recientes, contesta
@@ -1084,7 +1084,7 @@ def _directo_de_la_agenda(
     return texto_sin_citas(cita_cancelada(context))
 
 
-async def _horarios_de_hoy(
+async def _horarios_del_dia(
     ctx: AppContext,
     context: dict[str, Any],
     runtime: ToolRuntime,
@@ -1093,7 +1093,8 @@ async def _horarios_de_hoy(
     contesta: dict[str, str | None],
     tz: ZoneInfo,
 ) -> str | None:
-    """Barbería — «¿Puedo ir hoy?»: los horarios libres de hoy. O None.
+    """Barbería — «¿Puedo ir hoy?», «Quiero un corte mañana, ¿qué horarios
+    tienes?»: los horarios libres de ese día. O None.
 
     Solo si se sabe que no tiene cita: si la tiene, puede hablar de esa. Los
     horarios salen de `propose_slots`, que los deja listos para apartar.
@@ -1104,15 +1105,16 @@ async def _horarios_de_hoy(
         or runtime.citas != []
         or (isinstance(booking, dict) and booking.get("unresolved"))
         or any(m.type not in ("text", "button", "interactive", "audio") for m in inbound)
-        or not pregunta_si_hay_lugar_hoy(
-            _lo_que_dijo(recientes, contesta), contesta.get("ultimo_de_nea")
-        )
     ):
         return None
-    hoy = utcnow().astimezone(tz).date().isoformat()
-    texto = texto_de_hoy(await runtime.execute("propose_slots", {"fecha": hoy}), hoy)
+    dia = dia_que_pregunta(_lo_que_dijo(recientes, contesta), contesta.get("ultimo_de_nea"))
+    fecha = fecha_pedida(dia, utcnow().astimezone(tz).date())
+    if dia is None or fecha is None:
+        return None
+    resultado = await runtime.execute("propose_slots", {"fecha": fecha.isoformat()})
+    texto = texto_del_dia(resultado, fecha.isoformat(), dia)
     if texto is None:
-        logger.warning("horarios de hoy: la agenda no dio una respuesta clara — turno normal")
+        logger.warning("horarios del día: la agenda no dio una respuesta clara — turno normal")
     return texto
 
 

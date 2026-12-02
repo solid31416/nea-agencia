@@ -166,7 +166,7 @@ async def test_turno_si_no_elige_contesta_como_siempre(monkeypatch, eleccion):
 async def test_turno_lo_de_la_agenda_no_pasa_por_aqui(monkeypatch):
     ctx = _escena(monkeypatch)
     ctx.llm.replies = [LlmReply(content=NORMAL)]
-    assert await _di(ctx, "¿Puedo ir mañana?") == [NORMAL]
+    assert await _di(ctx, "¿Puedo ir mañana a las 4?") == [NORMAL]
     assert ctx.llm.calls[0]["tools"]
 
 

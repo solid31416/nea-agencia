@@ -14,7 +14,15 @@ import pytest
 
 from app import turn
 from app.crm import CrmError
-from app.horarios import pregunta_si_hay_lugar_hoy, texto_de_hoy
+from datetime import date
+
+from app.horarios import (
+    dia_que_pregunta,
+    fecha_pedida,
+    pregunta_si_hay_lugar_hoy,
+    texto_de_hoy,
+    texto_del_dia,
+)
 from app.llm import LlmReply
 
 from tests.conftest import CRM_CONV_ID, IDENTITY
@@ -47,7 +55,7 @@ def test_pregunta_por_hoy(mensaje):
         None, "", "hoy", "¿Puedo ir?", "¿Puedo ir mañana?", "No puedo ir hoy", "Sí, puedo ir hoy",
         # Pide algo más: eso no se puede perder.
         "¿Puedo ir hoy a las 4?", "¿Puedo ir hoy en la tarde?", "¿Puedo ir hoy con Toño?",
-        "¿Puedo ir hoy por un corte?", "¿Puedo ir hoy o mañana?", "¿Puedo ir hoy sin cita?",
+        "¿Puedo ir hoy o mañana?", "¿Puedo ir hoy sin cita?",
         "¿Puedo ir hoy y cuánto cuesta?", "¿Podemos ir hoy?", "¿Puede ir hoy mi hijo?",
         # A qué hora abren no es si hay lugar.
         "¿Abren hoy?", "¿Qué horario tienen hoy?", "¿Tengo cita hoy?",
@@ -55,6 +63,73 @@ def test_pregunta_por_hoy(mensaje):
 )  # fmt: skip
 def test_no_es_solo_esa_pregunta(mensaje):
     assert not pregunta_si_hay_lugar_hoy(mensaje)
+
+
+@pytest.mark.parametrize(
+    "mensaje, dia",
+    [
+        ("Quiero un corte mañana, ¿qué horarios tienes?", "manana"),
+        ("quiero un corte manana que horarios tienes", "manana"),
+        ("Necesito un corte y barba para mañana, ¿qué horarios hay?", "manana"),
+        ("Quiero un corte de cabello mañana, ¿qué horarios tienes?", "manana"),
+        ("¿Qué horarios tienes mañana para un corte?", "manana"),
+        ("¿Puedo ir hoy por un corte?", "hoy"),
+        ("Hola, ¿hay lugar pasado mañana?", "pasado"),
+        ("¿Puedo ir el viernes?", "viernes"),
+        ("¿Tienen citas disponibles este sábado?", "sabado"),
+        ("Quiero una cita para el miércoles, ¿qué horas tienen libres?", "miercoles"),
+    ],
+)  # fmt: skip
+def test_pregunta_por_un_dia(mensaje, dia):
+    assert dia_que_pregunta(mensaje) == dia
+
+
+@pytest.mark.parametrize(
+    "mensaje",
+    [
+        # Algo más que el día y el servicio: contesta el modelo.
+        "Quiero un corte mañana con Toño, ¿qué horarios tienes?",
+        "Quiero un corte para mi hijo mañana, ¿qué horarios tienes?",
+        "Quiero un corte mañana en la tarde, ¿qué horarios tienes?",
+        "Quiero un corte mañana a las 4, ¿qué horarios tienes?",
+        "¿Puedo ir el próximo viernes?", "¿Qué horario tienen mañana?",
+        "Quiero un corte, ¿qué horarios tienes?", "¿Puedo ir mañana o el viernes?",
+    ],
+)  # fmt: skip
+def test_no_es_solo_un_dia(mensaje):
+    assert dia_que_pregunta(mensaje) is None
+
+
+def test_la_fecha_se_cuenta_desde_hoy_del_negocio():
+    lunes = date(2026, 11, 30)
+    assert fecha_pedida("hoy", lunes) == lunes
+    assert fecha_pedida("manana", lunes) == date(2026, 12, 1)
+    assert fecha_pedida("pasado", lunes) == date(2026, 12, 2)
+    assert fecha_pedida("viernes", lunes) == date(2026, 12, 4)
+    assert fecha_pedida("domingo", lunes) == date(2026, 12, 6)
+    # «El lunes» dicho un lunes: ¿hoy o el que viene? Lo pregunta el modelo.
+    assert fecha_pedida("lunes", lunes) is None
+    assert fecha_pedida(None, lunes) is None
+
+
+def test_otro_dia_dice_cual_con_las_palabras_del_crm():
+    r = {
+        "ok": True,
+        "fecha": "2026-12-04",
+        "slots": [{"label": "viernes, 4 de diciembre, 10:00 am con Ana"}],
+    }
+    texto = texto_del_dia(r, "2026-12-04", "viernes")
+    assert texto.startswith("Para el viernes, 4 de diciembre, hay lugar a estas horas: 💈
+")
+    r["slots"] = [{"label": "mañana martes, 1 de diciembre, 10:00 am con Ana"}]
+    r["fecha"] = "2026-12-01"
+    assert texto_del_dia(r, "2026-12-01", "manana").startswith(
+        "Para mañana martes, 1 de diciembre, hay lugar"
+    )
+    sin = {"ok": False, "error": "dia_sin_horarios", "fecha": "2026-12-02", "estado": "closed"}
+    assert texto_del_dia(sin, "2026-12-02", "miercoles") == (
+        "El miércoles no tenemos horarios disponibles. ¿Qué otro día te gustaría venir? 😊"
+    )
 
 
 def test_sin_signos_puede_estar_contestando():
@@ -151,11 +226,17 @@ def test_si_no_esta_claro_no_dice_nada(resultado):
 # --- El turno completo --------------------------------------------------------
 
 
-def _hueco(utc: str, hora: str, quien: dict[str, str], *otros: dict[str, str]) -> dict[str, Any]:
+def _hueco(
+    utc: str,
+    hora: str,
+    quien: dict[str, str],
+    *otros: dict[str, str],
+    dia: str = "hoy lunes, 30 de noviembre",
+) -> dict[str, Any]:
     return {
         "startUtc": utc,
-        "dayIso": HOY,
-        "dayLabel": "hoy lunes, 30 de noviembre",
+        "dayIso": utc[:10],
+        "dayLabel": dia,
         "time": hora,
         "agenda": {"id": quien["id"], "name": quien["name"]},
         "otrasAgendas": [{"id": o["id"], "name": o["name"]} for o in otros],
@@ -210,6 +291,31 @@ async def test_turno_al_elegir_contesta_el_modelo_con_esos_horarios(monkeypatch)
     [llamada] = ctx.llm.calls
     assert "2026-11-30T21:00:00Z" in llamada["messages"][0]["content"]
     assert "book_session" in {t["function"]["name"] for t in llamada["tools"]}
+
+
+async def test_turno_con_servicio_y_dia_salen_los_horarios_sin_preguntar_barbero(monkeypatch):
+    """1 dic 2026: a esto el modelo contestó «¿Con qué barbero te gustaría?»."""
+    ctx = _escena(monkeypatch)
+    manana = "mañana martes, 1 de diciembre"
+    consulta = _agenda(
+        ctx,
+        [
+            _hueco("2026-12-01T16:00:00.000Z", "10:00 am", PICHI, TONO, TIKO, dia=manana),
+            _hueco("2026-12-01T16:30:00.000Z", "10:30 am", TONO, PICHI, TIKO, dia=manana),
+        ],
+        fecha="2026-12-01",
+    )
+    [texto] = await _di(ctx, "Quiero un corte mañana, ¿qué horarios tienes?")
+    assert texto == (
+        "Para mañana martes, 1 de diciembre, hay lugar a estas horas: 💈\n"
+        "- Con pichibarber, Toño barber o tikobarber: 10:00 am, 10:30 am\n"
+        "\n"
+        "¿A qué hora y con quién te gustaría? 😊"
+    )
+    assert consulta.await_args.kwargs["date"] == "2026-12-01"
+    assert ctx.llm.calls == []
+    conv = await ctx.store.get_or_create_conversation(IDENTITY)
+    assert len(await ctx.store.get_offered_slots(conv.id)) == 2
 
 
 async def test_turno_hoy_es_el_dia_del_negocio(monkeypatch):
