@@ -22,6 +22,38 @@ from openai import AsyncOpenAI
 
 logger = logging.getLogger("nea.llm")
 
+# Barbería (dic 2026) — con la temperatura de fábrica del proveedor, GLM
+# inventaba palabras («te search», «¿Te quiero apartar una cita?»). Baja, se
+# apega más a lo que se le da. OpenRouter no la manda a un modelo que no la
+# acepta, y si un proveedor la rechaza se deja de mandar (`_temperatura_ok`).
+TEMPERATURA = 0.2
+# En el prompt (app/prompt.py) todo lo de antes de esto es fijo para el
+# negocio; lo de después cambia en cada turno (fecha, hora, cliente).
+MARCA_DE_CONTEXTO = "\nCONTEXTO ACTUAL:"
+
+
+def con_cache_de_anthropic(model: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Claude por OpenRouter solo reusa lo ya leído si se le marca hasta dónde.
+
+    Los demás modelos lo hacen solos con el principio repetido, que ya va
+    primero. Aquí la parte fija del primer mensaje lleva `cache_control` y la
+    del turno va aparte. Lo que no tenga esa forma se manda como venía.
+    """
+    if not model.startswith("anthropic/") or not messages:
+        return messages
+    primero = messages[0]
+    texto = primero.get("content")
+    if primero.get("role") != "system" or not isinstance(texto, str) or not texto:
+        return messages
+    corte = texto.find(MARCA_DE_CONTEXTO)
+    fijo, resto = (texto[:corte], texto[corte:]) if corte > 0 else (texto, "")
+    partes: list[dict[str, Any]] = [
+        {"type": "text", "text": fijo, "cache_control": {"type": "ephemeral"}}
+    ]
+    if resto:
+        partes.append({"type": "text", "text": resto})
+    return [{**primero, "content": partes}, *messages[1:]]
+
 
 class LlmExhausted(Exception):
     """El LLM falló todos los reintentos — el turno debe degradar en silencio."""
@@ -122,6 +154,7 @@ class OpenAiLlm:
         self._reasoning_effort = reasoning_effort.strip()
         self._provider_sort = provider_sort.strip()
         self._extras_ok = True
+        self._temperatura_ok = True
         # Con proveedor propio (OpenRouter y compañía) no hay endpoint de
         # transcripción: el audio se manda DENTRO del chat, a un modelo que
         # sepa oír. Se decide aquí y no en cada llamada para que el camino sea
@@ -286,8 +319,12 @@ class OpenAiLlm:
                 extra = self._extras()
                 if extra:
                     kwargs["extra_body"] = extra
+                if self._temperatura_ok:
+                    kwargs["temperature"] = TEMPERATURA
                 resp = await self._client.chat.completions.create(
-                    model=self._model, messages=messages, **kwargs
+                    model=self._model,
+                    messages=con_cache_de_anthropic(self._model, messages),
+                    **kwargs,
                 )
                 u = getattr(resp, "usage", None)
                 if u is not None:
@@ -304,6 +341,11 @@ class OpenAiLlm:
             except Exception as exc:  # red, API, parseo — todo reintenta
                 last_error = exc
                 self._quiza_por_los_extras(exc)
+                if self._temperatura_ok and "temperature" in str(exc).lower():
+                    self._temperatura_ok = False
+                    logger.warning(
+                        "llm: %s no acepta temperature - se reintenta sin ella", self._model
+                    )
                 logger.warning("llm: fallo en intento %d: %s", attempt + 1, exc)
             if attempt < self.RETRIES:
                 await asyncio.sleep(2**attempt)  # 1 s, 2 s

@@ -75,6 +75,52 @@ class TestLoQueViajaEnLaLlamada:
         assert "provider" not in enviado
 
 
+class TestMenosInventos:
+    """Barbería (dic 2026): temperatura baja y caché de Claude."""
+
+    @respx.mock
+    async def test_la_temperatura_va_baja(self) -> None:
+        ruta = respx.post("https://prov.test/chat/completions").mock(return_value=_ok())
+        await OpenAiLlm("k", "z-ai/glm-5.3-flash", base_url="https://prov.test").complete(
+            [{"role": "user", "content": "hola"}]
+        )
+        assert json.loads(ruta.calls.last.request.content)["temperature"] == 0.2
+
+    @respx.mock
+    async def test_si_el_proveedor_la_rechaza_contesta_sin_ella(self) -> None:
+        ruta = respx.post("https://prov.test/chat/completions").mock(
+            side_effect=[
+                httpx.Response(400, json={"error": {"message": "temperature is not supported"}}),
+                _ok("sin temperatura"),
+            ]
+        )
+        llm = OpenAiLlm("k", "m", base_url="https://prov.test")
+        llm.RETRIES = 1
+        reply = await llm.complete([{"role": "user", "content": "hola"}])
+        assert reply.content == "sin temperatura"
+        assert "temperature" not in json.loads(ruta.calls.last.request.content)
+
+    @respx.mock
+    async def test_claude_marca_la_parte_fija_y_la_del_turno_va_aparte(self) -> None:
+        ruta = respx.post("https://prov.test/chat/completions").mock(return_value=_ok())
+        sistema = "REGLAS FIJAS\n\nCONTEXTO ACTUAL:\n- Fecha y hora del negocio: hoy."
+        mensajes = [{"role": "system", "content": sistema}, {"role": "user", "content": "hola"}]
+        llm = OpenAiLlm("k", "anthropic/claude-haiku-5.5", base_url="https://prov.test")
+        await llm.complete(mensajes)
+        fijo, turno = json.loads(ruta.calls.last.request.content)["messages"][0]["content"]
+        assert fijo == {"type": "text", "text": "REGLAS FIJAS\n", "cache_control": {"type": "ephemeral"}}
+        assert turno == {"type": "text", "text": "\nCONTEXTO ACTUAL:\n- Fecha y hora del negocio: hoy."}
+        # Lo que tiene el turno no se toca: lo sigue leyendo el resto de Nea.
+        assert mensajes[0]["content"] == sistema
+
+    @respx.mock
+    async def test_otro_modelo_recibe_el_texto_como_siempre(self) -> None:
+        ruta = respx.post("https://prov.test/chat/completions").mock(return_value=_ok())
+        mensajes = [{"role": "system", "content": "REGLAS\nCONTEXTO ACTUAL:\n- x"}]
+        await OpenAiLlm("k", "z-ai/glm-5.3-flash", base_url="https://prov.test").complete(mensajes)
+        assert json.loads(ruta.calls.last.request.content)["messages"] == mensajes
+
+
 class TestElSeguro:
     """Un modelo que no los acepte tiene que contestar igual."""
 
