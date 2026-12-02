@@ -119,8 +119,7 @@ def test_otro_dia_dice_cual_con_las_palabras_del_crm():
         "slots": [{"label": "viernes, 4 de diciembre, 10:00 am con Ana"}],
     }
     texto = texto_del_dia(r, "2026-12-04", "viernes")
-    assert texto.startswith("Para el viernes, 4 de diciembre, hay lugar a estas horas: 💈
-")
+    assert texto.startswith("Para el viernes, 4 de diciembre, hay lugar a estas horas: 💈\n")
     r["slots"] = [{"label": "mañana martes, 1 de diciembre, 10:00 am con Ana"}]
     r["fecha"] = "2026-12-01"
     assert texto_del_dia(r, "2026-12-01", "manana").startswith(
