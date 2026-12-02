@@ -1129,7 +1129,11 @@ def _con_la_agenda(
     if runtime.proposed or (hay_oferta and "?" in texto):
         return texto  # está eligiendo horario: no se le borran las opciones
     return con_datos_de_la_agenda(
-        texto, runtime.citas, profesionales=runtime.profesionales, tz=tz
+        texto,
+        runtime.citas,
+        profesionales=runtime.profesionales,
+        tz=tz,
+        recien=bool(getattr(runtime, "booked", False)),
     )
 
 

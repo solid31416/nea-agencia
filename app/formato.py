@@ -15,7 +15,9 @@ Lo que NO se toca, a propósito:
   enlace, y romperlo es peor que cualquier asterisco);
 - el formato que ya es de WhatsApp: `*negrita*`, `_cursiva_`, `~tachado~`;
 - las viñetas con `-` o `*` y las listas numeradas (WhatsApp las pinta);
-- emojis y acentos.
+- emojis y acentos. Solo se le pone el punto que falta a la frase que un
+  emoji separa de la siguiente: «…la barbería 💈 Te ayudo» → «…la barbería. 💈
+  Te ayudo» (Laboratorio, 2 dic 2026: el emoji quedaba a media oración).
 """
 from __future__ import annotations
 
@@ -56,6 +58,12 @@ _ENFASIS_DE_ENLACE = re.compile(
 )
 
 _LINEAS_EN_BLANCO = re.compile(r"\n(?:[ \t]*\n){2,}")
+# Un emoji entre dos frases sin punto: el de candados.EMOJI, sin importarlo
+# (formato no depende de las reglas de contenido).
+_EMOJI = r"[⌀-⏿☀-➿⬀-⯿\U0001f000-\U0001faff️‍]"
+_EMOJI_SIN_PUNTO = re.compile(
+    rf"(?<=[^\W_])[ \t]+((?:{_EMOJI})+)(?=[ \t]+[¿¡A-ZÁÉÍÓÚÑ])"
+)
 
 
 def a_whatsapp(texto: str) -> str:
@@ -92,6 +100,7 @@ def a_whatsapp(texto: str) -> str:
     s = s.replace("**", "")
 
     s = _TITULO.sub(lambda m: _titulo(m.group(1)), s)
+    s = _EMOJI_SIN_PUNTO.sub(r". \1", s)
 
     s = _LINEAS_EN_BLANCO.sub("\n\n", s).strip()
     return _MARCA.sub(lambda m: protegidos[int(m.group(1))], s)

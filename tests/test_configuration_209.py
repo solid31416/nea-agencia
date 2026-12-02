@@ -43,3 +43,12 @@ def test_standalone_chassis_keeps_its_existing_flow():
     profile = profile_from_payload({"profile": {"name": "Nea"}}, "Nea")
     assert not profile.cloud
     assert "calificarla según" in _chassis(profile)
+
+
+def test_emojis_en_su_lugar_y_una_sola_pregunta_al_ofrecer_horarios():
+    """Laboratorio, 2 dic 2026: emoji a media oración, 😕 en una queja y
+    «¿Cuál te acomoda y qué servicio quieres?»."""
+    chasis = _chassis(profile_from_payload(_perfil_desde_contexto({}), "Nea"))
+    assert "nunca a media oración" in chasis
+    assert "Ante una queja, un enojo o una mala noticia, ningún emoji." in chasis
+    assert "Al ofrecer horarios, la única pregunta es cuál le acomoda" in chasis

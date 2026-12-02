@@ -521,6 +521,8 @@ async def test_turno_sin_citas_sigue_sin_poder_inventar_una(monkeypatch):
 QUEDO = f"Listo, tu cita quedó confirmada para {MARTES_10['label']}. 🎉"
 SE_MOVIO = f"Listo, la cita quedó cambiada para {MARTES_10['label']}. 🙌"
 FIJO = f"Tu cita está confirmada: {MARTES_10['label']}. 💈"
+# Con algo más en el mensaje, «confirmada» se lee como recién apartada.
+EN_PIE = f"Tu cita sigue en pie: {MARTES_10['label']}. 💈"
 # Laboratorio, 30 nov 2026: el lead solo dijo «Sí, apártala». No había tal cita.
 DEL_LABORATORIO = (
     "Perfecto, ya está apartada: corte mañana martes 1 de diciembre, 10:00 con "
@@ -569,13 +571,14 @@ def test_lo_demas_lo_contesta_el_modelo(texto, ultimo):
     assert not pide_ver_su_cita(texto, ultimo)
 
 
-def _puesta(texto: str, *citas: dict[str, Any]) -> str:
+def _puesta(texto: str, *citas: dict[str, Any], recien: bool = False) -> str:
     contexto = _contexto(*citas)
     return con_datos_de_la_agenda(
         texto,
         citas_del_contexto(contexto) or [],
         profesionales=profesionales_del_contexto(contexto),
         tz=TZ,
+        recien=recien,
     )
 
 
@@ -589,24 +592,38 @@ def _puesta(texto: str, *citas: dict[str, Any]) -> str:
         ("¡Claro! Nos vemos mañana a las 10 a.m. con pichibarber.", FIJO),
         (
             "El corte cuesta $200. Tu cita sigue en pie mañana a las 10:00.",
-            f"{FIJO}\n\nEl corte cuesta $200.",
+            f"{EN_PIE}\n\nEl corte cuesta $200.",
         ),
         (
             "Claro, tienes cita mañana a las 10:00 con pichibarber. ¿Para qué día la cambio?",
-            f"{FIJO}\n\n¿Para qué día la cambio?",
+            f"{EN_PIE}\n\n¿Para qué día la cambio?",
         ),
         (
             "Tu cita es mañana a las 10:00 💈 ¿Te ayudo en algo más?",
-            f"{FIJO}\n\n¿Te ayudo en algo más?",
+            f"{EN_PIE}\n\n¿Te ayudo en algo más?",
         ),
         (
             "Tu cita sigue en pie. Te paso con el equipo para lo de mañana.",
-            f"{FIJO}\n\nTe paso con el equipo para lo de mañana.",
+            f"{EN_PIE}\n\nTe paso con el equipo para lo de mañana.",
         ),
     ],
 )
 def test_lo_que_dice_de_su_cita_sale_de_la_agenda(texto, sale):
     assert _puesta(texto, MARTES_10) == sale
+
+
+def test_al_pedir_otra_para_su_hijo_la_suya_sigue_en_pie():
+    """Laboratorio, 2 dic 2026: leyó «Tu cita está confirmada» al pedir otra."""
+    texto = (
+        "¡Claro! Tu cita de mañana a las 10:00 con pichibarber sigue igual. "
+        "¿Qué servicio necesita tu hijo?"
+    )
+    assert _puesta(texto, MARTES_10) == f"{EN_PIE}\n\n¿Qué servicio necesita tu hijo?"
+
+
+def test_si_se_aparto_en_este_turno_si_dice_confirmada():
+    texto = "Listo, mañana a las 10:00 con pichibarber. ¿Te ayudo en algo más?"
+    assert _puesta(texto, MARTES_10, recien=True) == f"{FIJO}\n\n¿Te ayudo en algo más?"
 
 
 @pytest.mark.parametrize(

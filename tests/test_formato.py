@@ -193,6 +193,37 @@ def test_no_quedan_marcadores_internos():
     assert salida == "Reserva: https://x.mx/a_b o https://y.mx"
 
 
+@pytest.mark.parametrize(
+    "entrada, esperado",
+    [
+        # Laboratorio, 2 dic 2026: el emoji quedaba a media oración.
+        (
+            "¡Hola! 👋 Soy Peter, el agente de IA de la barbería 💈 Te ayudo a apartar tu cita.",
+            "¡Hola! 👋 Soy Peter, el agente de IA de la barbería. 💈 Te ayudo a apartar tu cita.",
+        ),
+        ("Quedó agendada 🎉 ¿Algo más?", "Quedó agendada. 🎉 ¿Algo más?"),
+        ("Listo ✂️💈 Nos vemos", "Listo. ✂️💈 Nos vemos"),
+    ],
+)  # fmt: skip
+def test_el_emoji_entre_dos_frases_lleva_punto(entrada, esperado):
+    assert a_whatsapp(entrada) == esperado
+    assert a_whatsapp(esperado) == esperado
+
+
+@pytest.mark.parametrize(
+    "texto",
+    [
+        "¡Claro! 😊 La consulta cuesta $800.",
+        "Te esperamos 💈",
+        "Corte de cabello 💈 con Toño",
+        "💈 *Barbero:* Toño",
+        "Mañana a las 10:00 💈\n¿Te late?",
+    ],
+)  # fmt: skip
+def test_el_emoji_en_su_lugar_no_se_toca(texto):
+    assert a_whatsapp(texto) == texto
+
+
 # ------------------------------------------------- en el turno y el empujón ---
 
 _CRUDO = (

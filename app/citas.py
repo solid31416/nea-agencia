@@ -75,6 +75,22 @@ def texto_de_citas(citas: list[dict[str, Any]]) -> str:
     """
     if len(citas) == 1 and not citas[0]["para_quien"]:
         return f"Tu cita está confirmada: {citas[0]['label']}. 💈"
+    return _de_varias(citas)
+
+
+def texto_de_citas_junto_a_mas(citas: list[dict[str, Any]]) -> str:
+    """Su cita, cuando el mensaje también contesta otra cosa.
+
+    «Confirmada» se lee como si se acabara de apartar: en el Laboratorio (2 dic
+    2026) pidió otra cita para su hijo y lo primero que leyó fue «Tu cita está
+    confirmada». Aquí solo se le dice que la suya no se movió.
+    """
+    if len(citas) == 1 and not citas[0]["para_quien"]:
+        return f"Tu cita sigue en pie: {citas[0]['label']}. 💈"
+    return _de_varias(citas)
+
+
+def _de_varias(citas: list[dict[str, Any]]) -> str:
     return "\n".join(["Esto es lo que tengo en la agenda: 📅", *_lista(citas)])
 
 
@@ -329,11 +345,13 @@ def con_datos_de_la_agenda(
     *,
     profesionales: list[dict[str, str]],
     tz: ZoneInfo,
+    recien: bool = False,
 ) -> str:
     """Cambia lo que el texto diga de citas ya apartadas por los datos del CRM.
 
     Lo demás (un precio, una pregunta) se queda. Una cita «de más» puede estar
-    revuelta con el resto: entonces salen solo los datos.
+    revuelta con el resto: entonces salen solo los datos. `recien`: se apartó
+    o se movió en este turno, y entonces sí se dice que quedó confirmada.
     """
     fijo = texto_de_citas(citas)
     if not citas or texto.strip() == fijo:
@@ -402,4 +420,7 @@ def con_datos_de_la_agenda(
             lineas.append(" ".join(quedan))
     if not hablo:
         return texto
-    return "\n\n".join([fijo, "\n".join(lineas)]) if lineas else fijo
+    if not lineas:
+        return fijo
+    junto = fijo if recien else texto_de_citas_junto_a_mas(citas)
+    return "\n\n".join([junto, "\n".join(lineas)])
