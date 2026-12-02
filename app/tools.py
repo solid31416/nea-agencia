@@ -33,6 +33,7 @@ from app.crm import (
     SlotTaken,
 )
 from app.dias import nombra_un_dia
+from app.frecuencia import limpiar as limpiar_frecuencia
 from app.profile import BusinessProfile
 from app.state import AppContext, Conversation, OfferedSlot
 
@@ -78,6 +79,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "description": "agendo | dio_diy | handoff | sin_respuesta",
                     },
                     "notas": {"type": "string"},
+                    "cabello_cada_semanas": {
+                        "type": "integer",
+                        "description": (
+                            "Cada cuántas SEMANAS se corta el cabello, si el cliente lo dijo. "
+                            "«cada 15 días» = 2, «cada mes» = 4, «cada mes y medio» = 6."
+                        ),
+                    },
+                    "barba_cada_semanas": {
+                        "type": "integer",
+                        "description": "Igual, para la barba, si el cliente lo dijo.",
+                    },
                 },
             },
         },
@@ -841,7 +853,7 @@ class ToolRuntime:
 
     async def _update_ficha(self, args: dict[str, Any]) -> dict[str, Any]:
         # Tolera el drift del LLM: manda lo que haya, el CRM normaliza flojo.
-        ficha = {k: v for k, v in args.items() if v is not None}
+        ficha = limpiar_frecuencia({k: v for k, v in args.items() if v is not None})
         if not ficha:
             return {"ok": True, "nota": "sin campos nuevos"}
         await self._ctx.crm.put_ficha(self._crm_conv_id, ficha)

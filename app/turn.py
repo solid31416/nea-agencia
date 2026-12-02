@@ -38,6 +38,7 @@ from app.cierres import todo_es_cierre
 from app.crm import CrmConflict, CrmError, CrmUnreachable
 from app.crm_brains import DESPACHO_SUPERADO
 from app.formato import a_whatsapp
+from app.frecuencia import PREGUNTA as PREGUNTA_FRECUENCIA, PREGUNTADA as FRECUENCIA_PREGUNTADA, hay_que_preguntar
 from app.guardadas import buscar_guardada
 from app.horarios import dia_que_pregunta, fecha_pedida, texto_del_dia
 from app.hostility import ALERT as HOSTILITY_ALERT, hostile_streak
@@ -764,14 +765,23 @@ async def _responder(
     # historial es lo ya convertido para que el modelo no aprenda de vuelta
     # el formato que el lead ve roto (app/formato.py).
     sent = False
+    preguntar_frecuencia = False
     if final_text and final_text.strip():
-        final_text = a_whatsapp(runtime.finalize_reply(final_text.strip()))
+        final_text, preguntar_frecuencia = _con_pregunta_de_frecuencia(
+            runtime.finalize_reply(final_text.strip()), runtime, context
+        )
+        final_text = a_whatsapp(final_text)
     if final_text and final_text.strip():
         await escribiendo.parar()
         estado = await _send_estado(ctx, conv.id, crm_conv_id, final_text)
         sent = estado == "enviado"
         if sent:
             await ctx.store.add_message(conv.id, "assistant", final_text)
+            if preguntar_frecuencia:
+                try:
+                    await ctx.crm.put_ficha(crm_conv_id, {FRECUENCIA_PREGUNTADA: True})
+                except CrmError as exc:  # best-effort: a lo más se pregunta otra vez
+                    logger.warning("turno %s: no pude anotar la pregunta de frecuencia: %s", crm_conv_id, exc)
         elif estado == "superado":
             # vocerocrm-cloud 237: el cliente escribió otra vez mientras se
             # pensaba esto, y el despacho nuevo trae TODA la ráfaga. Se calla,
@@ -1116,6 +1126,24 @@ async def _horarios_del_dia(
     if texto is None:
         logger.warning("horarios del día: la agenda no dio una respuesta clara — turno normal")
     return texto
+
+
+def _con_pregunta_de_frecuencia(
+    texto: str, runtime: Any, context: dict[str, Any] | None
+) -> tuple[str, bool]:
+    """Barbería — al apartar, UNA vez por cliente: cada cuánto se corta.
+
+    Lo pone el código (app/frecuencia.py), no el modelo; lo que el cliente
+    conteste lo guarda el modelo en la ficha. No va si el turno pasa con una
+    persona, ni al mover una cita.
+    """
+    if (
+        getattr(runtime, "booking_confirmation", None) is None
+        or getattr(runtime, "handoff_reason", None) is not None
+        or not hay_que_preguntar(((context or {}).get("contact") or {}).get("ficha"))
+    ):
+        return texto, False
+    return f"{texto}\n\n{PREGUNTA_FRECUENCIA}", True
 
 
 def _con_la_agenda(
