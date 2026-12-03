@@ -828,7 +828,13 @@ async def _responder(
     else:
         if runtime.proposed:
             updates["phase"] = "agendando"
-        if sent and not conv.followup_sent and not settings.cloud_mode and not prueba:
+        if (
+            sent
+            and settings.followup_enabled
+            and not conv.followup_sent
+            and not settings.cloud_mode
+            and not prueba
+        ):
             updates["followup_due_at"] = utcnow() + timedelta(
                 hours=settings.followup_hours
             )

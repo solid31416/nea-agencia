@@ -68,6 +68,9 @@ def make_settings(**overrides: Any) -> Settings:
         history_window=10,
         allowed_wa_ids="",
         followup_hours=4.0,
+        # Las pruebas del seguimiento lo prueban encendido; apagado es el
+        # valor de la barbería (test_followup.py lo cubre).
+        followup_enabled=True,
         database_url="",
         port=8000,
     )

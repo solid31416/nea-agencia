@@ -45,6 +45,8 @@ class FollowupWorker:
     async def tick(self, now: datetime | None = None) -> None:
         if self._ctx.settings.cloud_mode:
             return  # Cloud coordination is opt-in and durable in the CRM, never a second sender.
+        if not self._ctx.settings.followup_enabled:
+            return  # Barbería: apagado (FOLLOWUP_ENABLED); ni los ya programados salen.
         now = now or utcnow()
         for conv in await self._ctx.store.due_followups(now):
             # Claim atómico ANTES de enviar: jamás un segundo empujón.

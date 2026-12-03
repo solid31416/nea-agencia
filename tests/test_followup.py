@@ -175,3 +175,28 @@ async def test_followup_sale_si_el_cliente_escribio_despues_del_equipo(respx_moc
     await FollowupWorker(ctx).tick()
     assert messages.call_count == 1
     await ctx.crm.aclose()
+
+
+async def test_seguimiento_apagado_por_defecto_en_la_barberia(respx_mock):
+    """Barbería (2026-12-03): «el mensaje de sigues por aquí a las 4 horas
+    quítalo». Apagado, ni los ya programados salen."""
+    from tests.conftest import make_settings
+
+    assert make_settings(followup_enabled=False).followup_enabled is False
+    from app.config import Settings
+
+    assert Settings.model_fields["followup_enabled"].default is False
+
+    ctx = make_ctx(make_settings(followup_enabled=False))
+    ctx.llm.replies = [LlmReply(content="¿Seguimos donde nos quedamos? 😊")]
+    conv = await preparar_conversacion(ctx)
+    respx_mock.get(f"{CRM_URL}/api/bot/context").mock(
+        return_value=httpx.Response(200, json=crm_context())
+    )
+    messages = respx_mock.post(f"{CRM_URL}/api/bot/messages").mock(
+        return_value=httpx.Response(200, json={"messageId": "m1"})
+    )
+    await FollowupWorker(ctx).tick()
+    assert messages.call_count == 0
+    assert ctx.store.conversations[conv.id].followup_sent is False
+    await ctx.crm.aclose()

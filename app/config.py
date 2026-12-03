@@ -187,6 +187,11 @@ class Settings(BaseSettings):
     # de pruebas en vivo había que cerrarle la puerta a los leads reales.
     tester_wa_ids: str = ""  # CSV; vacía = responde a todos (Constitución V)
     followup_hours: float = 4.0
+    # Barbería (2026-12-03): el «¿sigues por aquí?» a las FOLLOWUP_HOURS va
+    # APAGADO. El dueño lo quitó: «puede ser molesto recibir un mensaje así».
+    # Apagado no se programa ninguno y los ya programados no salen.
+    # FOLLOWUP_ENABLED=true lo vuelve a encender.
+    followup_enabled: bool = False
     # Candado de cierre (app/stall.py): cuándo Nea se despide de una
     # conversación que no va a ningún lado y cuánto calla después. Los
     # valores por defecto son los de siempre; 0 apaga ese disparador.
