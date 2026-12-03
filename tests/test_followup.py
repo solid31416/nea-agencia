@@ -135,3 +135,43 @@ async def test_followup_espera_el_turno_vivo_y_se_calla_si_el_lead_escribio(resp
 
     assert messages.call_count == 0  # ya hubo conversación: sin empujón
     await ctx.crm.aclose()
+
+
+async def test_followup_se_omite_si_lo_ultimo_fue_del_equipo(respx_mock):
+    """Barbería (2026-12-03): la IA vuelve sola a los 5 minutos de que una
+    persona escribió; el «¿seguimos?» no le llega a quien ya atendió el equipo."""
+    ctx = make_ctx()
+    ctx.llm.replies = [LlmReply(content="¿Seguimos donde nos quedamos? 😊")]
+    conv = await preparar_conversacion(ctx)
+    await ctx.store.update_conversation(
+        conv.id, last_inbound_at=utcnow() - timedelta(hours=5)
+    )
+    equipo = (utcnow() - timedelta(hours=4, minutes=50)).isoformat()
+    respx_mock.get(f"{CRM_URL}/api/bot/context").mock(
+        return_value=httpx.Response(200, json=crm_context(last_team_out_at=equipo))
+    )
+    messages = respx_mock.post(f"{CRM_URL}/api/bot/messages").mock(
+        return_value=httpx.Response(200, json={"messageId": "m1"})
+    )
+    await FollowupWorker(ctx).tick()
+    assert messages.call_count == 0
+    await ctx.crm.aclose()
+
+
+async def test_followup_sale_si_el_cliente_escribio_despues_del_equipo(respx_mock):
+    ctx = make_ctx()
+    ctx.llm.replies = [LlmReply(content="¿Seguimos donde nos quedamos? 😊")]
+    conv = await preparar_conversacion(ctx)
+    await ctx.store.update_conversation(
+        conv.id, last_inbound_at=utcnow() - timedelta(hours=5)
+    )
+    equipo = (utcnow() - timedelta(hours=6)).isoformat()
+    respx_mock.get(f"{CRM_URL}/api/bot/context").mock(
+        return_value=httpx.Response(200, json=crm_context(last_team_out_at=equipo))
+    )
+    messages = respx_mock.post(f"{CRM_URL}/api/bot/messages").mock(
+        return_value=httpx.Response(200, json={"messageId": "m1"})
+    )
+    await FollowupWorker(ctx).tick()
+    assert messages.call_count == 1
+    await ctx.crm.aclose()

@@ -201,6 +201,7 @@ def crm_context(
     window_open: bool = True,
     conv_id: str = CRM_CONV_ID,
     ad_headline: str | None = None,
+    last_team_out_at: str | None = None,
 ) -> dict[str, Any]:
     return {
         "contact": {
@@ -216,6 +217,7 @@ def crm_context(
             "windowOpen": window_open,
             "windowExpiresAt": "2026-07-18T00:00:00Z",
             "handoffAt": None,
+            **({"lastTeamOutAt": last_team_out_at} if last_team_out_at else {}),
         },
         "lead": {"id": "ld_1", "stageName": "Nuevo"},
         "adOrigen": {"headline": ad_headline, "hasCtwaClid": True}

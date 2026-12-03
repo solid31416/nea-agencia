@@ -13,6 +13,8 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from app.atencion_humana import _fecha
+
 from app.crm import CrmConflict, CrmError
 from app.formato import a_whatsapp
 from app.llm import LlmExhausted
@@ -115,6 +117,17 @@ class FollowupWorker:
             return
         if not info.get("aiEnabled", False):
             logger.info("followup %s: IA pausada — omitido", conv.wa_identity)
+            return
+        # Barbería (2026-12-03): la IA vuelve sola a los minutos de que una
+        # persona del equipo escribió. Si lo último fue del equipo (después
+        # del último mensaje del cliente), el «¿seguimos?» del agente sobra:
+        # ese cliente ya lo atendió una persona.
+        equipo = _fecha(info.get("lastTeamOutAt"))
+        if equipo is not None and (ultimo_inbound is None or equipo >= ultimo_inbound):
+            logger.info(
+                "followup %s: lo último lo escribió el equipo — omitido",
+                conv.wa_identity,
+            )
             return
         if not info.get("windowOpen", False):
             logger.info(
