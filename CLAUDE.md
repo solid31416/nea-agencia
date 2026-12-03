@@ -21,7 +21,7 @@ idempotentes al arranque · httpx (CRM y OpenAI) · pytest + respx · Docker
 | El chasis conductual del agente | `app/prompt.py` (NO relajar los NUNCA) |
 | La capa de persona del negocio | `app/profile.py` (CRM → brief local → mínimo) |
 | Barbería: la duda con respuesta guardada sale tal cual | `app/guardadas.py` — el modelo solo elige el número (`faq` del perfil); si duda o falla, turno normal, y lo de la agenda no pasa por aquí |
-| Barbería: «¿Puedo ir hoy?» o «Quiero un corte mañana, ¿qué horarios tienes?» sale de la agenda, sin el modelo | `app/horarios.py` (reconoce el mensaje completo, el día y arma el texto) + `_horarios_del_dia` en `app/turn.py` — consulta con `propose_slots`, para que lo que se muestra se pueda apartar; si pide algo más o la agenda no es clara, turno normal |
+| Barbería: «¿Puedo ir hoy?» o «Quiero un corte mañana, ¿qué horarios tienes?» sale de la agenda, sin el modelo; «Dame todos los horarios» sin día → «¿Para qué día?» (`PREGUNTA_DIA`) y de ese día, todas las horas con todos los barberos (`pide_todos_los_horarios`) | `app/horarios.py` (reconoce el mensaje completo, el día y arma el texto) + `_horarios_del_dia` en `app/turn.py` — consulta con `propose_slots`, para que lo que se muestra se pueda apartar; si pide algo más o la agenda no es clara, turno normal |
 | Las acciones del bot | `app/tools.py` + orquestación en `app/turn.py` |
 | El contrato con el CRM | `app/crm.py` (espejo del bot gateway de vocero) · prueba gemela del despacho en `tests/test_despacho_raiz.py` |
 | La entrada (despacho del CRM, los dos modos) | `app/dispatch.py` · cola durable `app/dispatch_store.py` + `app/dispatch_worker.py` |

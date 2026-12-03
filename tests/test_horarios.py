@@ -17,7 +17,9 @@ from app.crm import CrmError
 from datetime import date
 
 from app.horarios import (
+    PREGUNTA_DIA,
     dia_que_pregunta,
+    pide_todos_los_horarios,
     fecha_pedida,
     pregunta_si_hay_lugar_hoy,
     texto_de_hoy,
@@ -375,3 +377,113 @@ async def test_turno_sin_agenda_contesta_el_modelo(monkeypatch):
     ctx.llm.replies = [LlmReply(content=NORMAL)]
     assert await _di(ctx, "¿Puedo ir hoy?") == [NORMAL]
     consulta.assert_not_awaited()
+
+
+# --- «Dame todos los horarios» (3 dic 2026) -----------------------------------
+#
+# Una clienta pidió «todos los horarios con todos los barberos» y recibió tres
+# horas de la mañana de cada día, como si no hubiera más. El dueño pidió:
+# preguntar para qué día y de ese día dar todas las horas.
+
+
+@pytest.mark.parametrize(
+    "mensaje",
+    [
+        "Dame todos los horarios que tengas con todos los barberos por favor",
+        "Dame porfa todos los horarios que tengas para ver en cual me puedo acomodar "
+        "y se me facilita el tiempo por favor",
+        "Nomas tienes esos horarios?",
+        "¿Tienes más horarios?",
+        "¿Qué otros horarios tienes?",
+        "¿Cuáles son todas las horas que tienen esta semana?",
+    ],
+)
+def test_pide_todos_sin_dia_se_le_pregunta_cual(mensaje):
+    assert pide_todos_los_horarios(mensaje) == "preguntar"
+
+
+@pytest.mark.parametrize(
+    ("mensaje", "dia"),
+    [
+        ("Dame todos los horarios del jueves", "jueves"),
+        ("todos los horarios de mañana porfa", "manana"),
+        ("¿Qué otros horarios tienes hoy?", "hoy"),
+        ("¿Tienes más horarios pasado mañana?", "pasado"),
+    ],
+)
+def test_pide_todos_de_un_dia(mensaje, dia):
+    assert pide_todos_los_horarios(mensaje) == dia
+
+
+@pytest.mark.parametrize(
+    "mensaje",
+    [
+        "Dame todos los horarios en la tarde",
+        "¿Tienes más horarios después de las 5?",
+        "¿Todos los barberos cortan igual?",
+        "Quiero corte y barba",
+        "hola",
+        "",
+    ],
+)
+def test_una_franja_u_otra_cosa_la_contesta_el_modelo(mensaje):
+    assert pide_todos_los_horarios(mensaje) is None
+
+
+@pytest.mark.parametrize(
+    ("mensaje", "dia"),
+    [
+        ("El jueves", "jueves"),
+        ("mañana", "manana"),
+        ("para el sábado por favor", "sabado"),
+        ("viernes 4 de diciembre", "viernes"),
+        ("Hoy", "hoy"),
+    ],
+)
+def test_contesta_el_dia_que_se_le_pregunto(mensaje, dia):
+    assert pide_todos_los_horarios(mensaje, PREGUNTA_DIA) == dia
+
+
+def test_un_dia_suelto_sin_la_pregunta_no_es_esto():
+    assert pide_todos_los_horarios("El jueves") is None
+    assert pide_todos_los_horarios("El jueves", "¿Qué servicio te gustaría?") is None
+
+
+def test_si_ya_se_le_pregunto_y_vuelve_a_pedir_todo_contesta_el_modelo():
+    assert pide_todos_los_horarios("dame todos los horarios", PREGUNTA_DIA) is None
+
+
+async def test_turno_todos_los_horarios_pregunta_el_dia_sin_el_modelo(monkeypatch):
+    ctx = _escena(monkeypatch)
+    consulta = _agenda(ctx, HUECOS)
+    assert await _di(ctx, "Dame todos los horarios que tengas con todos los barberos por favor") == [
+        PREGUNTA_DIA
+    ]
+    consulta.assert_not_awaited()
+    assert ctx.llm.calls == []
+    ctx.crm.post_handoff.assert_not_awaited()
+
+
+async def test_turno_al_decir_el_dia_salen_todas_las_horas_con_todos(monkeypatch):
+    ctx = _escena(monkeypatch)
+    manana = "mañana martes, 1 de diciembre"
+    horas = [("16:00", "10:00 am"), ("19:00", "1:00 pm"), ("22:00", "4:00 pm"), ("23:30", "5:30 pm")]
+    huecos = [
+        _hueco(f"2026-12-01T{utc}:00.000Z", hora, TONO, PICHI, TIKO, dia=manana) for utc, hora in horas
+    ]
+    consulta = _agenda(ctx, huecos, fecha="2026-12-01")
+    conv = await ctx.store.get_or_create_conversation(IDENTITY)
+    await ctx.store.add_message(conv.id, "user", "Dame todos los horarios que tengas")
+    await ctx.store.add_message(conv.id, "assistant", PREGUNTA_DIA)
+    ctx.store.messages[-1].created_at = AHORA
+    [texto] = await _di(ctx, "mañana")
+    assert texto == (
+        "Para mañana martes, 1 de diciembre, hay lugar a estas horas: 💈\n"
+        "- Con Toño barber, pichibarber o tikobarber: 10:00 am, 1:00 pm, 4:00 pm, 5:30 pm\n"
+        "\n"
+        "¿A qué hora y con quién te gustaría? 😊"
+    )
+    assert consulta.await_args.kwargs["date"] == "2026-12-01"
+    assert ctx.llm.calls == []
+    # Todas quedan listas para apartar.
+    assert len(await ctx.store.get_offered_slots(conv.id)) == 4

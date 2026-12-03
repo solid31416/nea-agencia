@@ -196,3 +196,76 @@ def _o(nombres: list[str]) -> str:
     if len(nombres) == 1:
         return nombres[0]
     return f"{', '.join(nombres[:-1])} o {nombres[-1]}"
+
+
+# --- «Dame todos los horarios» -----------------------------------------------
+#
+# Barbería — 3 dic 2026: una clienta pidió «todos los horarios con todos los
+# barberos» y el modelo le dio tres horas de la mañana de cada día, como si no
+# hubiera más (el reparto de varios días solo trae las primeras). El dueño
+# pidió: preguntar para qué día y de ESE día dar todas las horas. Lo hace el
+# código: la pregunta es fija y las horas salen de la agenda, como arriba.
+
+PREGUNTA_DIA = (
+    "¿Para qué día quieres ver los horarios? 😊 Te paso todos los de ese día, "
+    "con todos los barberos."
+)
+# Cómo se reconoce esa pregunta en lo último que dijo Nea (ya en plano).
+_MARCA_PREGUNTA_DIA = "te paso todos los de ese dia"
+
+_TODOS = re.compile(
+    r"\b(?:"
+    r"tod[oa]s? (?:los |las |tus |sus )?(?:horarios|horas|espacios|lugares|turnos)"
+    r"|todo (?:el |tu |su )?horario"
+    r"|(?:mas|otros|otras) (?:horarios|horas|opciones)"
+    r"|(?:que|cuales) otr[oa]s (?:horarios|horas|opciones)"
+    r"|(?:nomas|nada mas|solo|solamente|unicamente) (?:tienes|tienen|tiene|hay|habia|manejas|manejan) "
+    r"(?:esos|esas|esos horarios|esas horas|eso)"
+    r")\b"
+)
+# Una franja o una hora es algo más que pidió: eso lo contesta el modelo.
+_FRANJA = re.compile(
+    rf"\b(?:tarde|tardes|noche|mediodia|medio dia|temprano|(?:en|por|de) la {_MANANA}|"
+    r"(?:a|desde|hasta|despues de|antes de) las? \d+)\b"
+)
+_DIA_EN = re.compile(rf"\b(?:hoy|pasado {_MANANA}|{_MANANA}|{'|'.join(_SEMANA)})\b")
+_SOLO_UN_DIA = re.compile(
+    r"(?:(?:si|ok|va|pues|mejor|seria|para|el|este|que sea|del|de) )*"
+    rf"(?:hoy|pasado {_MANANA}|{_MANANA}|{'|'.join(_SEMANA)})"
+    r"(?: \d{1,2})?(?: de [a-z]+)?"
+    + _CORTESIA
+)
+
+
+def _dia_de(plano: str) -> str | None:
+    """«hoy», «manana», «pasado» o el día de la semana sin acento, si lo nombra."""
+    m = _DIA_EN.search(plano)
+    if m is None:
+        return None
+    d = m.group(0)
+    if d.startswith("pasado"):
+        return "pasado"
+    return "manana" if re.fullmatch(_MANANA, d) else d
+
+
+def pide_todos_los_horarios(texto: str | None, ultimo_de_nea: str | None = None) -> str | None:
+    """¿Pide TODOS los horarios (o contesta el día que se le preguntó)?
+
+    - «preguntar»: los pide sin decir el día → se le pregunta para qué día.
+    - «hoy», «manana», «pasado» o el día de la semana: los de ese día.
+    - None: no es eso (o pidió una franja u hora): contesta el modelo.
+    """
+    plano = " ".join(re.findall(r"\w+", _plano(texto or "")))
+    if not plano:
+        return None
+    nea = " ".join(re.findall(r"\w+", _plano(ultimo_de_nea or "")))
+    # Contesta la pregunta de «¿para qué día?» con solo un día.
+    if _MARCA_PREGUNTA_DIA in nea and _SOLO_UN_DIA.fullmatch(plano):
+        return _dia_de(plano)
+    if not _TODOS.search(plano) or _FRANJA.search(plano):
+        return None
+    dia = _dia_de(plano)
+    if dia:
+        return dia
+    # Ya se le preguntó y vuelve a pedir sin día: que conteste el modelo.
+    return None if _MARCA_PREGUNTA_DIA in nea else "preguntar"

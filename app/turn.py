@@ -40,7 +40,13 @@ from app.crm_brains import DESPACHO_SUPERADO
 from app.formato import a_whatsapp
 from app.frecuencia import PREGUNTA as PREGUNTA_FRECUENCIA, PREGUNTADA as FRECUENCIA_PREGUNTADA, hay_que_preguntar
 from app.guardadas import buscar_guardada
-from app.horarios import dia_que_pregunta, fecha_pedida, texto_del_dia
+from app.horarios import (
+    PREGUNTA_DIA,
+    dia_que_pregunta,
+    fecha_pedida,
+    pide_todos_los_horarios,
+    texto_del_dia,
+)
 from app.hostility import ALERT as HOSTILITY_ALERT, hostile_streak
 from app.candados import (
     MANIPULACION_ALERT,
@@ -1117,7 +1123,16 @@ async def _horarios_del_dia(
         or any(m.type not in ("text", "button", "interactive", "audio") for m in inbound)
     ):
         return None
-    dia = dia_que_pregunta(_lo_que_dijo(recientes, contesta), contesta.get("ultimo_de_nea"))
+    ultimo = contesta.get("ultimo_de_nea")
+    lo_que_dijo = _lo_que_dijo(recientes, contesta)
+    dia = dia_que_pregunta(lo_que_dijo, ultimo)
+    if dia is None:
+        # «Dame todos los horarios»: sin día, se le pregunta cuál; con día (o
+        # contestando esa pregunta), todos los de ese día (app/horarios.py).
+        todos = pide_todos_los_horarios(lo_que_dijo, ultimo)
+        if todos == "preguntar":
+            return PREGUNTA_DIA
+        dia = todos
     fecha = fecha_pedida(dia, utcnow().astimezone(tz).date())
     if dia is None or fecha is None:
         return None

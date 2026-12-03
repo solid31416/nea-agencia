@@ -625,7 +625,9 @@ def _cobertura(query: dict[str, Any] | None) -> dict[str, Any]:
         "embonen con lo que pidió. Esta lista es un REPARTO, no toda la agenda: "
         "si pide un día u hora que no ves aquí, llama propose_slots con "
         "fecha=AAAA-MM-DD ANTES de contestarle. Nunca digas que un día u hora "
-        "no tiene agenda sin haber consultado ese día."
+        "no tiene agenda sin haber consultado ese día. Si pide TODOS los "
+        "horarios sin decir el día, NO le des este reparto como si fuera todo: "
+        "pregúntale para qué día y consulta ese día con fecha."
     )
     if not query:
         return {"instrucciones": base}
@@ -982,7 +984,9 @@ class ToolRuntime:
                     f"{', '.join(horas)}. Si la hora que pidió ESTÁ en esa "
                     "lista, SÍ está libre: ofrécesela. Si no está, dilo y "
                     "ofrécele las más cercanas de esa lista, con su etiqueta tal "
-                    "cual. Máximo 3. Para reservar usa el start_utc del slot "
+                    "cual. Máximo 3, salvo que pida TODOS los horarios: entonces "
+                    "dale todas las horas de esa lista, con quién está libre. Para "
+                    "reservar usa el start_utc del slot "
                     "(viene en UTC, no se lo digas al lead)."
                 ),
             }
