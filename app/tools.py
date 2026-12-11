@@ -607,7 +607,7 @@ def _fecha_pedida(value: Any) -> str | None:
         return None
 
 
-def _cobertura(query: dict[str, Any] | None) -> dict[str, Any]:
+def _cobertura(query: dict[str, Any] | None, maximo: int = 3) -> dict[str, Any]:
     """Qué decirle al modelo de lo que NO viene en el reparto.
 
     Antes se le decía "esta es TODA la agenda: los días que no aparecen NO
@@ -617,7 +617,7 @@ def _cobertura(query: dict[str, Any] | None) -> dict[str, Any]:
     (solo veía las 3 primeras horas del día).
     """
     base = (
-        "Ofrécele máximo 3, con su etiqueta tal cual (día incluido), los que "
+        f"Ofrécele máximo {maximo}, con su etiqueta tal cual (día incluido), los que "
         "embonen con lo que pidió. Esta lista es un REPARTO, no toda la agenda: "
         "si pide un día u hora que no ves aquí, llama propose_slots con "
         "fecha=AAAA-MM-DD ANTES de contestarle. Nunca digas que un día u hora "
@@ -834,6 +834,11 @@ class ToolRuntime:
             ),
         }
 
+    def _max_horarios(self) -> int:
+        """Cuántos horarios ofrece a la vez (agencia: MAX_HORARIOS_OFRECIDOS)."""
+        settings = getattr(self._ctx, "settings", None)
+        return int(getattr(settings, "max_horarios_ofrecidos", 3) or 3)
+
     async def _propose_slots(self, args: dict[str, Any]) -> dict[str, Any]:
         fecha = _fecha_pedida(args.get("fecha"))
         if args.get("fecha") and fecha is None:
@@ -895,7 +900,7 @@ class ToolRuntime:
             "dias_con_agenda": sorted(
                 {s.label.rsplit(",", 1)[0].strip() for s in slots}
             ),
-            **_cobertura(query),
+            **_cobertura(query, self._max_horarios()),
         }
         if fecha_ignorada:
             resultado["fecha_no_consultada"] = fecha_ignorada
@@ -937,7 +942,7 @@ class ToolRuntime:
                     f"{', '.join(horas)}. Si la hora que pidió ESTÁ en esa "
                     "lista, SÍ está libre: ofrécesela. Si no está, dilo y "
                     "ofrécele las más cercanas de esa lista, con su etiqueta tal "
-                    "cual. Máximo 3. Para reservar usa el start_utc del slot "
+                    f"cual. Máximo {self._max_horarios()}. Para reservar usa el start_utc del slot "
                     "(viene en UTC, no se lo digas al lead)."
                 ),
             }

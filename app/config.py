@@ -190,6 +190,11 @@ class Settings(BaseSettings):
     # Agencia (Treviño AI): horario local (AGENT_TIMEZONE) en que puede salir
     # el seguimiento, «HH:MM-HH:MM». Vacío = a cualquier hora, como siempre.
     followup_window: str = ""
+    # Agencia (Treviño AI) — que no insista con la cita (app/insistencia.py).
+    # Cuántas veces puede invitar a la cita en una conversación (0 apaga la
+    # regla) y cuántos horarios ofrece a la vez.
+    max_invitaciones_cita: int = Field(default=2, ge=0)
+    max_horarios_ofrecidos: int = Field(default=2, ge=1, le=12)
     # Candado de cierre (app/stall.py): cuándo Nea se despide de una
     # conversación que no va a ningún lado y cuánto calla después. Los
     # valores por defecto son los de siempre; 0 apaga ese disparador.

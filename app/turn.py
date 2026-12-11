@@ -42,6 +42,7 @@ from app.stall import (
 )
 from app.profile import resolve_profile
 from app.atencion_humana import nota_atencion_humana
+from app.insistencia import alerta_invitaciones, es_invitacion_a_cita, motivo_horarios
 from app.prompt import build_system_prompt, zona_del_negocio
 from app.state import AppContext, BotMessage, InboundMessage, utcnow
 from app.tools import (
@@ -555,6 +556,18 @@ async def _responder(
     if not turno.releer and any(intenta_manipular(m.text) for m in inbound):
         logger.warning("turno %s: el lead intenta cambiarle las reglas — alerta en el turno", crm_conv_id)
         messages.append({"role": "system", "content": MANIPULACION_ALERT})
+    # Agencia (Treviño AI) — que no insista con la cita (app/insistencia.py).
+    # El conteo es determinista, como el de la hostilidad. Con horarios ya
+    # ofrecidos el lead está agendando: ahí no hay nada que frenar.
+    alerta_cita = None
+    if streak < 3 and not cerrar_sin_rumbo and not offered:
+        alerta_cita = alerta_invitaciones(
+            [m.content for m in recientes if m.role == "assistant"],
+            int(getattr(settings, "max_invitaciones_cita", 0) or 0),
+        )
+    if alerta_cita:
+        logger.info("turno %s: ya invitó a la cita — alerta para no insistir", crm_conv_id)
+        messages.append({"role": "system", "content": alerta_cita})
 
     # --- LLM con tools ----------------------------------------------------
     runtime = ToolRuntime(
@@ -605,7 +618,11 @@ async def _responder(
     conocido = _lo_que_vio(messages)
     visto_hasta = len(messages)
     motivo = _motivo_para_corregir(final_text, previos, puede_callar) or _motivo_candado(
-        final_text, runtime, conocido
+        final_text,
+        runtime,
+        conocido,
+        maximo_horarios=int(getattr(settings, "max_horarios_ofrecidos", 0) or 0),
+        sin_invitar=alerta_cita is not None,
     )
     if motivo is not None:
         logger.warning("turno %s: la respuesta no sirve (%s) — pido otra", crm_conv_id, motivo)
@@ -902,10 +919,32 @@ def _lo_que_vio(messages: list[dict[str, Any]]) -> str:
     return "\n".join(trozos)
 
 
-def _motivo_candado(texto: str | None, runtime: Any, conocido: str) -> str | None:
-    """Lo que el lead vería y no es cierto (app/candados.py), o None."""
+def _motivo_candado(
+    texto: str | None,
+    runtime: Any,
+    conocido: str,
+    *,
+    maximo_horarios: int = 0,
+    sin_invitar: bool = False,
+) -> str | None:
+    """Lo que el lead vería y no es cierto (app/candados.py), o None.
+
+    Agencia: también lo que rompe las reglas de la cita (app/insistencia.py):
+    más horarios que el máximo, o invitar cuando el turno pidió no hacerlo.
+    Se corrige UNA vez; si la segunda vuelve a fallar en esto, sale igual
+    (insistir de más no amerita pasarle la conversación a una persona).
+    """
     if not texto or not texto.strip():
         return None
+    propuso = bool(getattr(runtime, "proposed", False))
+    horarios = motivo_horarios(texto, propuso, maximo_horarios)
+    if horarios:
+        return horarios
+    if sin_invitar and not propuso and es_invitacion_a_cita(texto):
+        return (
+            "volvía a invitar a la cita y el sistema te pidió no hacerlo en este "
+            "mensaje. Contesta lo que pregunta, sin mencionar la cita"
+        )
     if afirma_agendado(texto) and not runtime.booked:
         return (
             "decía que la cita quedó agendada, pero no la agendaste. No la des por "
