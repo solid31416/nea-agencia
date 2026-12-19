@@ -14,6 +14,7 @@ nunca tumba el turno.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date, datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -729,6 +730,60 @@ def _nota_de_libres(slots: list[dict[str, Any]]) -> dict[str, str]:
     }
 
 
+def _con_quien_acepto(
+    pregunta: str | None, respuesta: str | None, profesionales: list[dict[str, str]]
+) -> dict[str, str] | None:
+    """Barbería — con quién aceptó el lead, si no hay duda; None si la hay.
+
+    En la prueba de dic 2026 Nea preguntó «¿a las 3 con Demo 2, va?», el lead
+    dijo que sí y el modelo apartó con Demo 3, que era el de la etiqueta. Solo
+    cuenta cuando la pregunta (o, si no nombra a nadie, el mensaje entero)
+    nombra a UNO y el lead no nombró a otro al contestar.
+    """
+    if not pregunta or not respuesta or _nombrados(respuesta, profesionales):
+        return None
+    ultima = pregunta.rpartition("¿")[2] if "¿" in pregunta else ""
+    nombrados = _nombrados(ultima, profesionales) or _nombrados(pregunta, profesionales)
+    return nombrados[0] if len(nombrados) == 1 else None
+
+
+def _nombrados(texto: str, profesionales: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Los profesionales que nombra el texto: completo, o el primer nombre si es único."""
+    plano = _sin_acentos(texto)
+    primeros = [(_sin_acentos(p["name"]).split() or [""])[0] for p in profesionales]
+
+    def dice(nombre: str) -> bool:
+        return bool(nombre) and re.search(rf"(?<!\w){re.escape(nombre)}(?!\w)", plano) is not None
+
+    return [
+        p
+        for p, primero in zip(profesionales, primeros)
+        if dice(_sin_acentos(p["name"]).strip())
+        or (primeros.count(primero) == 1 and dice(primero))
+    ]
+
+
+def _con_otro_para_llm(
+    pedido: str, slots: list[OfferedSlot], crudos: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Las horas en que el profesional pedido está ocupado y otro puede."""
+    lista = _slots_for_llm(slots, crudos)
+    return {
+        "ocupado_pero_con_otro": lista,
+        "si_pidio_una_de_esas_horas": (
+            f"a las horas de `ocupado_pero_con_otro` {pedido} está ocupado, pero está "
+            "libre quien dice la etiqueta (y los de `tambien_libres`). Si el lead "
+            "pidió una de esas horas, díselo en ESTE mensaje: primero esa misma "
+            f"hora con UNO que sí puede y luego las más cercanas de {pedido}. Si ya "
+            "dijo que le da igual con quién, o que solo puede a esa hora, "
+            "ofrécele solo esa hora con uno que sí puede. Si la hora que pidió no "
+            "está aquí ni en `horas_libres`, nadie puede a esa hora. Nunca lo "
+            "cambies de persona sin decírselo; al reservar manda en `profesional` "
+            "a quien aceptó."
+        ),
+    }
+
+
 def _etiqueta_real(
     label: str, del_crm: Any, profesionales: list[dict[str, str]]
 ) -> str:
@@ -921,7 +976,14 @@ class ToolRuntime:
             return self._sin_agenda()
         query = consulta.get("query") if isinstance(consulta.get("query"), dict) else None
         if fecha:
-            return await self._huecos_del_dia(fecha, consulta["slots"], query)
+            con_otro = (
+                await self._con_otro_ese_dia(fecha, profesional, consulta["slots"], query)
+                if profesional
+                else []
+            )
+            return await self._huecos_del_dia(
+                fecha, consulta["slots"], query, profesional, con_otro
+            )
 
         slots = _slots_from_payload(self._conv.id, consulta["slots"])
         if not slots:
@@ -951,8 +1013,58 @@ class ToolRuntime:
             )
         return resultado
 
+    async def _con_otro_ese_dia(
+        self,
+        fecha: str,
+        profesional: dict[str, str],
+        suyos: list[dict[str, Any]],
+        query: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        """Barbería — las horas en que el pedido NO puede y otro sí.
+
+        En la prueba de dic 2026 pidieron «a las 3 con Demo 1», que estaba
+        ocupado: el agente ofreció otras horas de Demo 1 y calló que Demo 2
+        estaba libre a las 3 (9 de 9, aun con la regla escrita en el rol: no
+        hacía la segunda consulta). Aquí se hace siempre.
+
+        Va DESPUÉS de la suya a propósito: el CRM deja reservable solo lo de la
+        última consulta, y la de todos incluye también las horas del pedido.
+        Si falla, se sigue con lo suyo: es un extra, no tumba la respuesta.
+        """
+        if len(self.profesionales) < 2 or not query or query.get("date") != fecha:
+            return []
+        if query.get("status") not in ("available", "full"):
+            return []  # cerrado, pasado o sin agenda: nadie atiende ese día
+        try:
+            todos = await self._ctx.crm.consultar_huecos(
+                self._crm_conv_id,
+                date=fecha,
+                limit=MAX_OFFERED,
+                per_day=OFFER_PER_DAY,
+                days=OFFER_DAYS,
+            )
+        except (AgendaUnavailable, CrmError) as exc:
+            logger.warning("tools: no pude ver quién más está libre el %s: %s", fecha, exc)
+            return []
+        otra = todos.get("query")
+        if not isinstance(otra, dict) or otra.get("date") != fecha:
+            return []
+        horas_suyas = {_parse_utc(str(s.get("startUtc") or "")) for s in suyos}
+        return [
+            s
+            for s in todos["slots"]
+            if _parse_utc(str(s.get("startUtc") or "")) not in horas_suyas
+            and isinstance(s.get("agenda"), dict)
+            and s["agenda"].get("id") != profesional["id"]
+        ]
+
     async def _huecos_del_dia(
-        self, fecha: str, raw: list[dict[str, Any]], query: dict[str, Any] | None
+        self,
+        fecha: str,
+        raw: list[dict[str, Any]],
+        query: dict[str, Any] | None,
+        profesional: dict[str, str] | None = None,
+        con_otro: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Un día concreto: todas sus horas, o por qué no hay ninguna.
 
@@ -964,9 +1076,28 @@ class ToolRuntime:
             return await self._dia_no_consultado(fecha, raw)
         status = query.get("status")
         slots = _slots_from_payload(self._conv.id, raw, limit=MAX_OFFERED_DIA)
+        de_otros = _slots_from_payload(self._conv.id, con_otro or [], limit=MAX_OFFERED_DIA)
+        extra: dict[str, Any] = {}
+        if profesional and de_otros:
+            extra = _con_otro_para_llm(profesional["name"], de_otros, con_otro or [])
+        if profesional and not slots and de_otros:
+            # Él ya no tiene nada ese día, pero el día no está lleno.
+            await self._ctx.store.replace_offered_slots(self._conv.id, de_otros)
+            self.proposed = True
+            return {
+                "ok": True,
+                "fecha": fecha,
+                "horas_libres": [],
+                "slots": [],
+                **extra,
+                "instrucciones": (
+                    f"{profesional['name']} ya no tiene horas libres el {fecha}, pero "
+                    "otros sí. Díselo y ofrécele la hora que pidió con quien puede."
+                ),
+            }
         if status == "available" and slots:
             horas = [s.label.rsplit(",", 1)[-1].strip() for s in slots]
-            await self._ctx.store.replace_offered_slots(self._conv.id, slots)
+            await self._ctx.store.replace_offered_slots(self._conv.id, slots + de_otros)
             self.proposed = True
             para_llm = _slots_for_llm(slots, raw)
             return {
@@ -979,6 +1110,7 @@ class ToolRuntime:
                 "horas_libres": horas,
                 "slots": para_llm,
                 **_nota_de_libres(para_llm),
+                **extra,
                 "instrucciones": (
                     f"horas libres del {fecha} (hora del negocio): "
                     f"{', '.join(horas)}. Si la hora que pidió ESTÁ en esa "
@@ -1141,6 +1273,24 @@ class ToolRuntime:
             return None, None
         profesional = resolver_profesional(args.get("profesional"), self.profesionales)
         if profesional is not None:
+            aceptado = _con_quien_acepto(
+                self._ultimo_de_nea, self._respuesta, self.profesionales
+            )
+            if aceptado is not None and aceptado["id"] != profesional["id"]:
+                logger.warning(
+                    "tools: el lead aceptó con %s y el modelo iba a apartar con %s — no se guarda",
+                    aceptado["name"], profesional["name"],
+                )
+                return None, {
+                    "ok": False,
+                    "error": "no_es_con_quien_acepto",
+                    "detalle": (
+                        f"la cita NO se guardó: le preguntaste si con {aceptado['name']} "
+                        f"y aceptó eso, no con {profesional['name']}. Vuelve a llamar con "
+                        f"`profesional`={aceptado['name']}. Solo si el lead pidió "
+                        "cambiar de persona, pregúntale antes con quién la quiere"
+                    ),
+                }
             return profesional, None
         return None, {
             "ok": False,

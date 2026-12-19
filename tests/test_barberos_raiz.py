@@ -18,6 +18,7 @@ from app.prompt import _lineas_profesionales
 from app.tools import (
     ToolRuntime,
     _etiqueta_real,
+    _nombrados,
     profesionales_del_contexto,
     tool_schemas,
 )
@@ -103,9 +104,9 @@ async def escena():
     ctx.crm = cliente
     conv = await ctx.store.get_or_create_conversation(IDENTITY)
 
-    def runtime(contexto: dict[str, Any] = CONTEXTO) -> ToolRuntime:
+    def runtime(contexto: dict[str, Any] = CONTEXTO, **extra: Any) -> ToolRuntime:
         return ToolRuntime(
-            ctx, conv, CRM_CONV_ID, profesionales=profesionales_del_contexto(contexto)
+            ctx, conv, CRM_CONV_ID, profesionales=profesionales_del_contexto(contexto), **extra
         )
 
     yield runtime, red
@@ -121,7 +122,8 @@ def _cita(**extra: Any) -> dict[str, Any]:
 async def test_el_barbero_pedido_si_llega_al_crm(escena, fecha):
     runtime, red = escena
     r = await runtime().execute("propose_slots", {"profesional": "Toño", **fecha})
-    assert red.de("/api/bot/availability")[-1].url.params["agendaId"] == "brb_tono"
+    # La primera es la suya; con fecha sigue otra de todos (quién más puede).
+    assert red.de("/api/bot/availability")[0].url.params["agendaId"] == "brb_tono"
     assert r["ok"] and r["slots"][0]["label"] == f"{DIA}, 10:00 con Toño barber"
     assert "tambien_libres" not in r["slots"][0] and "con_quien" not in r
 
@@ -238,3 +240,133 @@ def test_las_herramientas_y_el_prompt_lo_piden():
 def test_el_cliente_cloud_no_lo_manda_al_reservar():
     assert CrmClient.supports_booking_agenda is True
     assert BrainsCrmClient.supports_booking_agenda is False
+
+
+# — El barbero pedido está ocupado a esa hora y otro no (dic 2026) —
+
+TRES_Z = "2026-12-01T21:00:00Z"
+
+
+def _a_las(hora: str, utc: str, quien: dict[str, str], otras: list[dict[str, str]] | None = None):
+    h = _hueco(quien, otras)
+    h.update(startUtc=utc, label=f"mar 1 dic, {hora} con {quien['name']}", time=hora)
+    return h
+
+
+def _agenda_con_tono_ocupado_a_las_3(red: _Crm, monkeypatch, suyos: bool = True) -> None:
+    """Toño: libre a las 2:30. A las 3 solo pueden pichi y tiko."""
+    tono, pichi, tiko = BARBEROS
+    original = _Crm.__call__
+
+    def responde(self: _Crm, request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/api/bot/availability":
+            return original(self, request)
+        self.vistas.append(request)
+        fecha = request.url.params.get("date")
+        a_230 = _a_las("2:30 pm", "2026-12-01T20:30:00.000Z", tono)
+        if request.url.params.get("agendaId") == tono["id"]:
+            slots = [a_230] if suyos else []
+            estado = "available" if suyos else "full"
+        else:
+            slots = [*([a_230] if suyos else []), _a_las("3:00 pm", TRES_Z, pichi, [tiko])]
+            estado = "available"
+        return httpx.Response(200, json={"slots": slots, "query": {"date": fecha, "status": estado}})
+
+    monkeypatch.setattr(_Crm, "__call__", responde)
+
+
+async def test_ocupado_a_esa_hora_dice_quien_si_puede(escena, monkeypatch):
+    runtime, red = escena
+    _agenda_con_tono_ocupado_a_las_3(red, monkeypatch)
+    r = await runtime().execute("propose_slots", {"profesional": "Toño", "fecha": "2026-12-01"})
+    assert [s["label"] for s in r["slots"]] == [f"{DIA}, 2:30 pm con Toño barber"]
+    assert r["ocupado_pero_con_otro"] == [
+        {"start_utc": TRES_Z, "label": f"{DIA}, 3:00 pm con pichibarber", "tambien_libres": ["tikobarber"]}
+    ]
+    assert "Toño barber está ocupado" in r["si_pidio_una_de_esas_horas"]
+    # La de todos va al final: el CRM solo deja reservable la última.
+    assert "agendaId" not in red.de("/api/bot/availability")[-1].url.params
+
+
+@pytest.mark.parametrize("quien,agenda", [("pichibarber", "brb_pichi"), ("tikobarber", "brb_tiko")])
+async def test_esa_hora_con_el_otro_se_aparta_sin_volver_a_consultar(
+    escena, monkeypatch, quien, agenda
+):
+    runtime, red = escena
+    _agenda_con_tono_ocupado_a_las_3(red, monkeypatch)
+    rt = runtime()
+    await rt.execute("propose_slots", {"profesional": "Toño", "fecha": "2026-12-01"})
+    r = await rt.execute("book_session", {**_cita(profesional=quien), "start_utc": TRES_Z})
+    assert r["ok"] is True and red.cuerpo()["agendaId"] == agenda
+    assert len(red.de("/api/bot/availability")) == 2
+
+
+async def test_dia_lleno_para_el_pedido_pero_no_para_los_demas(escena, monkeypatch):
+    runtime, red = escena
+    _agenda_con_tono_ocupado_a_las_3(red, monkeypatch, suyos=False)
+    r = await runtime().execute("propose_slots", {"profesional": "Toño", "fecha": "2026-12-01"})
+    assert r["ok"] is True and r["horas_libres"] == []
+    assert r["ocupado_pero_con_otro"][0]["label"].endswith("3:00 pm con pichibarber")
+
+
+async def test_si_falla_la_segunda_consulta_quedan_sus_horas(escena, monkeypatch):
+    runtime, red = escena
+    original = _Crm.__call__
+
+    def responde(self: _Crm, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/bot/availability" and "agendaId" not in request.url.params:
+            return httpx.Response(500)
+        return original(self, request)
+
+    monkeypatch.setattr(_Crm, "__call__", responde)
+    r = await runtime().execute("propose_slots", {"profesional": "Toño", "fecha": "2026-12-01"})
+    assert r["ok"] is True and r["slots"] and "ocupado_pero_con_otro" not in r
+
+
+# — Se aparta con quien el lead aceptó, no con el de la etiqueta —
+
+
+@pytest.mark.parametrize("accion", ["book_session", "reschedule_session"])
+async def test_no_se_aparta_con_otro_del_que_acepto(escena, accion):
+    runtime, red = escena
+    rt = runtime(
+        ultimo_de_nea="Entonces te aparto el martes a las 10 con Toño, ¿va? 😊",
+        respuesta="Sí, apártala",
+    )
+    await rt.execute("propose_slots", {})
+    r = await rt.execute(accion, _cita(profesional="pichibarber"))
+    assert r["ok"] is False and r["error"] == "no_es_con_quien_acepto"
+    assert "Toño barber" in r["detalle"]
+    assert red.de("/api/bot/bookings") == [] and rt.booked is False
+    r = await rt.execute(accion, _cita(profesional="Toño"))
+    assert r["ok"] is True and red.cuerpo()["agendaId"] == "brb_tono"
+
+
+@pytest.mark.parametrize(
+    "nea,lead",
+    [
+        # Nombró a varios: cuál eligió lo entiende el modelo.
+        ("¿Te aparto con Toño o con pichibarber?", "La primera"),
+        ("Toño está ocupado, pero pichibarber sí puede. ¿Te la aparto con él?", "Sí"),
+        # El lead pidió a otro al contestar.
+        ("¿Te aparto a las 10 con Toño?", "Mejor con pichibarber"),
+        # La pregunta manda sobre lo demás del mensaje.
+        ("Toño está ocupado. ¿Te aparto con pichibarber?", "Sí"),
+        # No se sabe qué le contestó, o no se nombró a nadie.
+        (None, None),
+        ("¿Te aparto a las 10?", "Sí"),
+    ],
+)
+async def test_si_hay_duda_el_candado_no_estorba(escena, nea, lead):
+    runtime, red = escena
+    rt = runtime(ultimo_de_nea=nea, respuesta=lead)
+    await rt.execute("propose_slots", {})
+    r = await rt.execute("book_session", _cita(profesional="pichibarber"))
+    assert r["ok"] is True and red.cuerpo()["agendaId"] == "brb_pichi"
+
+
+def test_demo_1_no_se_confunde_con_demo_10():
+    demos = [{"id": str(n), "name": f"Demo {n}"} for n in (1, 2, 10)]
+    assert [p["id"] for p in _nombrados("¿te aparto con Demo 10?", demos)] == ["10"]
+    assert [p["id"] for p in _nombrados("*Demo 1*, ¿va?", demos)] == ["1"]
+    assert _nombrados("la demo está lista", demos) == []
