@@ -745,6 +745,51 @@ _CON_QUIEN_SEA = re.compile(
 )
 
 
+_CUANTAS = {"dos": 2, "tres": 3, "cuatro": 4, "cinco": 5, "seis": 6, **{str(n): n for n in range(2, 7)}}
+_N = "|".join(_CUANTAS)
+# Nea: «¿Te aparto las tres citas?». El lead: «Sí, aparta las tres». «Las dos» a
+# secas no cuenta: puede ser la hora o los dos barberos.
+_DICE_N_CITAS = re.compile(rf"\b({_N}) (?:citas|cortes|lugares)\b(?! (?:anteriores|canceladas))")
+_APARTA_N = re.compile(
+    rf"\b(?:apart|agend|reserv|confirm)\w* (?:l[ao]s )?({_N})\b(?! de la| en punto|:)"
+)
+_SOLO_UNA = re.compile(r"\b(?:solo|solamente|nada mas|nomas|unicamente|mejor)\b")
+_FAMILIA = (
+    r"(?:hij|espos|herman|pap|mam|amig|novi|prim|sobrin|nin|cunad|suegr|tio|tia|abuel|"
+    r"compadre|marido|mujer|senora|jef|chav|compa)\w*"
+)
+_VARIAS_PERSONAS = re.compile(
+    rf"\b(?:{_N}) (?:citas|cortes|lugares|personas)\b|\bsomos (?:{_N})\b"
+    rf"|\bpara mi\b.*\b(?:y|otr[ao])\b.*\b(?:para (?:mi|el|la|un|una) (?:otr[ao] )?{_FAMILIA}|para otra persona)"
+    rf"|\bpara (?:mi|el|la) {_FAMILIA}\b.*\by\b.*\bpara mi\b(?! {_FAMILIA})"
+    rf"|\bmis? {_FAMILIA} y (?:yo|para mi|a mi|mi {_FAMILIA})\b|\by mis? {_FAMILIA}\b|\byo y mi\b",
+    re.DOTALL,
+)
+
+
+def citas_que_acepto(pregunta: str | None, respuesta: str | None) -> int:
+    """Barbería — cuántas citas aceptó apartar de una vez; 0 si no lo dijo."""
+    lead = _sin_acentos(respuesta or "")
+    if _SOLO_UNA.search(lead):
+        return 0
+    if m := _APARTA_N.search(lead):
+        return _CUANTAS[m[1]]
+    nea = _sin_acentos(pregunta or "").rpartition("¿")[2] if "¿" in (pregunta or "") else ""
+    m = _DICE_N_CITAS.search(nea)
+    return _CUANTAS[m[1]] if m else 0
+
+
+def _horas_nombradas(texto: str | None) -> list[set[int]]:
+    """Como `horas_dichas`, y «a las 11 y media» son las 11:30."""
+    texto = re.sub(r"\b(\d{1,2}) y media\b", r"\1:30", texto or "", flags=re.IGNORECASE)
+    return horas_dichas(re.sub(r"\b(\d{1,2}) y cuarto\b", r"\1:15", texto, flags=re.IGNORECASE))
+
+
+def pide_para_varias(texto: str | None) -> bool:
+    """«Para mí y para mi hijo», «somos tres», «dos cortes»."""
+    return _VARIAS_PERSONAS.search(_sin_acentos(texto or "")) is not None
+
+
 def _con_quien_acepto(
     pregunta: str | None, respuesta: str | None, profesionales: list[dict[str, str]]
 ) -> dict[str, str] | None:
@@ -845,6 +890,7 @@ class ToolRuntime:
         puede_cancelar: bool = False,
         ultimo_de_nea: str | None = None,
         respuesta: str | None = None,
+        dijo: str | None = None,
     ) -> None:
         self._ctx = ctx
         # Barbería — cancelar (app/cancelacion.py): lo último que Nea le dijo
@@ -852,6 +898,8 @@ class ToolRuntime:
         self.puede_cancelar = puede_cancelar
         self._ultimo_de_nea = ultimo_de_nea
         self._respuesta = respuesta
+        # Lo mismo, también cuando es su primer mensaje y no contesta nada.
+        self._dijo = dijo
         self.por_cancelar: dict[str, Any] | None = None
         self.cancelada: dict[str, Any] | None = None
         # Barbería — tiene varias y no se sabe cuál quiere mover o cancelar.
@@ -1319,6 +1367,8 @@ class ToolRuntime:
                 "detalle": "solo puedes agendar un horario que ya ofreciste",
                 "slots_ofrecidos": _slots_for_llm(offered),
             }
+        if error := self._no_es_la_hora(chosen, offered, accion):
+            return None, error
         # Deja rastro de sobre qué frase del lead se tomó la decisión: cuando
         # una cita sale mal, esto dice si hubo confirmación o se asumió.
         logger.info(
@@ -1328,6 +1378,47 @@ class ToolRuntime:
             str(args.get("dia_confirmado") or "")[:120],
         )
         return chosen, None
+
+    def _no_es_la_hora(
+        self, chosen: OfferedSlot, offered: list[OfferedSlot], accion: str
+    ) -> dict[str, Any] | None:
+        """Barbería — el error si esa hora no la nombró ninguno de los dos.
+
+        En la prueba de dic 2026 Nea preguntó «¿te aparto a las 11:00?», el lead
+        dijo que sí y el modelo mandó el start_utc de las 11:30 (2 de 21): era
+        un horario ofrecido, y se guardaba.
+        """
+
+        def minuto(s: OfferedSlot) -> int:
+            local = s.start_utc.astimezone(self._tz)
+            return local.hour * 60 + local.minute
+
+        ofrecidas = {minuto(s) for s in offered}
+        nea = self._ultimo_de_nea or ""
+        # Una hora suelta puede ser otra cosa («salgo a las 2», «cerramos a las
+        # 8»): solo cuenta si se ofreció. Las de la pregunta cuentan siempre.
+        dichas = [
+            h
+            for texto in (self._dijo or self._respuesta, nea)
+            for h in _horas_nombradas(texto)
+            if h & ofrecidas
+        ]
+        if "¿" in nea:
+            dichas += _horas_nombradas(nea.rpartition("¿")[2])
+        if not dichas or any(minuto(chosen) in h for h in dichas):
+            return None
+        buenas = [s for s in offered if any(minuto(s) in h for h in dichas)]
+        logger.warning("tools: %s a %s no es la hora que se habló — no se guarda", accion, chosen.label)
+        return {
+            "ok": False,
+            "error": "no_es_la_hora_que_acepto",
+            "detalle": (
+                f"NO se guardó nada: {chosen.label} no es la hora que hablaron. Vuelve a "
+                "llamar con el start_utc de la hora correcta. Si no viene en `slots`, "
+                "pregúntale al lead antes de cambiarle la hora"
+            ),
+            "slots": _slots_for_llm(buenas),
+        }
 
     def _con_quien(
         self, args: dict[str, Any], chosen: OfferedSlot, accion: str = "book_session"
@@ -1357,7 +1448,8 @@ class ToolRuntime:
                     "error": "ya_ocupado_por_la_otra",
                     "detalle": (
                         f"la cita NO se guardó: {profesional['name']} ya quedó a esa hora con "
-                        "la otra persona. Vuelve a llamar con otro que esté libre a esa hora"
+                        "otra de estas personas. Vuelve a llamar con alguien más"
+                        f"{self._quien_queda(chosen.start_utc)}"
                     ),
                 }
             # Con una ya apartada en este turno («aparta las dos»), lo que
@@ -1545,6 +1637,24 @@ class ToolRuntime:
             # El CRM respondería lo mismo; así el modelo no vuelve a ofrecer
             # horarios a quien solo está confirmando.
             return self._ya_tiene_cita(self.citas)
+        if (
+            self.proposed
+            and not self._apartadas
+            and len(self.profesionales) > 1
+            and "apart" not in _sin_acentos(self._ultimo_de_nea or "")
+            and pide_para_varias(self._dijo)
+        ):
+            # Los horarios se acaban de consultar: el lead no los ha visto, y el
+            # CRM solo dejaría apartar la primera. Se le preguntan todas juntas.
+            return {
+                "ok": False,
+                "error": "confirma_todas_antes",
+                "detalle": (
+                    "NO se apartó nada todavía: pidió cita para varias personas. En UN solo "
+                    "mensaje dile quién va con quién y a qué hora, y pregúntale si apartas "
+                    "todas («¿Te aparto las dos citas?»). Cuando acepte, apártalas"
+                ),
+            }
         chosen, error = await self._resolve_offered(args, "book_session")
         if error is not None or chosen is None:
             return error or {"ok": False, "error": "slot_no_ofrecido"}
@@ -1634,10 +1744,29 @@ class ToolRuntime:
                 "si en la conversación pidió cita para VARIAS personas y aceptó, aparta "
                 "AHORA la que falta: llama otra vez book_session, con `para_quien` (basta "
                 "«hijo»: no esperes su nombre) y, si es a la misma hora, con OTRO "
-                "`profesional` libre. No vuelvas a consultar horarios. Si solo pidió una, ya "
-                "terminaste"
+                f"`profesional`{self._quien_queda(self._apartadas[-1]['inicio'])}. Si faltan "
+                "varias, llámala una vez por persona en esta misma respuesta. No vuelvas a "
+                "consultar horarios. Si solo pidió una, ya terminaste"
             )
         }
+
+    def _quien_queda(self, inicio: datetime) -> str:
+        """A quién no se le ha dado nadie a esa hora en este turno."""
+        usados = {a["profesional"] for a in self._apartadas if a["inicio"] == inicio}
+        quedan = [p["name"] for p in self.profesionales if p["id"] not in usados]
+        return f" (a esa hora ya no uses a los que apartaste; quedan: {', '.join(quedan)})" if quedan else ""
+
+    @property
+    def faltan_por_apartar(self) -> int:
+        """Aceptó «las tres» y solo quedaron dos: cuántas faltan."""
+        if not self._apartadas:
+            return 0
+        return max(
+            0,
+            citas_que_acepto(self._ultimo_de_nea, self._respuesta)
+            - len(self._apartadas)
+            - len(self.citas or []),
+        )
 
     def finalize_reply(self, text: str) -> str:
         """Booking confirmation is authoritative, not left to model wording.
@@ -1690,6 +1819,13 @@ class ToolRuntime:
         for otra in self.otras_confirmadas:
             cual = f"de {otra['para_quien']}" if otra["para_quien"] else "otra"
             parts.append(f"Y la {cual} quedó confirmada para {otra['label']}. 🎉")
+        if faltan := self.faltan_por_apartar:
+            # Sin decir «tres citas»: en el siguiente turno se leería como otra petición.
+            cuantas = "una" if faltan == 1 else str(faltan)
+            parts.append(
+                f"⚠️ Me {'faltó' if faltan == 1 else 'faltaron'} {cuantas} por apartar. "
+                "¿Para quién es y a qué hora te reviso?"
+            )
         if data.get("meeting_url"):
             parts.append(f"Enlace de la reunión: {data['meeting_url']}")
         elif data.get("link_pending"):

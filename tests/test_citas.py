@@ -36,6 +36,7 @@ from app.dispatch import _procesar
 from app.ensayo import CrmDeEnsayo
 from app.llm import LlmExhausted, LlmReply, ToolCall
 from app.prompt import _booking_lines
+from app.state import OfferedSlot
 from app.tools import ToolRuntime, profesionales_del_contexto
 from app.turn import ACUSE_TRASPASO
 from tests.conftest import CRM_CONV_ID, IDENTITY, crm_context, make_ctx
@@ -707,3 +708,33 @@ async def test_turno_una_cita_que_no_existe_no_le_llega(monkeypatch):
 def test_sin_citas_dice_si_la_ultima_se_cancelo():
     [cancelada] = citas_del_contexto(_contexto(MARTES_10))
     assert f"La de {MARTES_10['label']} se canceló." in texto_sin_citas(cancelada)
+
+
+# --- Apartó y el modelo se quedó sin palabras -----------------------------------
+
+
+@pytest.mark.parametrize("caida", [False, True])
+async def test_turno_si_aparto_el_cliente_siempre_se_entera(monkeypatch, caida):
+    """Dic 2026: apartó dos, se le acabaron las rondas y no contestó nada."""
+    ctx = _turno(monkeypatch)
+    ctx.crm.create_booking = AsyncMock(return_value={"label": MARTES_10["label"], "meetingLink": None})
+    conv = await ctx.store.get_or_create_conversation(IDENTITY)
+    inicio = datetime(2026, 12, 1, 16, 0, tzinfo=timezone.utc)
+    await ctx.store.replace_offered_slots(
+        conv.id, [OfferedSlot(conversation_id=conv.id, start_utc=inicio, end_utc=None, label=MARTES_10["label"])]
+    )
+
+    def llama(nombre: str, **args: Any) -> LlmReply:
+        return LlmReply(content=None, tool_calls=[ToolCall(id="t", name=nombre, arguments=args)])
+
+    aparta = llama(
+        "book_session", start_utc="2026-12-01T16:00:00Z", dia_confirmado="sí, el martes", profesional="pichibarber"
+    )
+    ctx.llm.complete = AsyncMock(
+        side_effect=[aparta, LlmExhausted("caído")]
+        if caida
+        else [aparta, *[llama("update_ficha", notas="x")] * 4]
+    )
+    [enviado] = await _di(ctx, "Sí, apártala")
+    assert enviado.startswith("Listo, tu cita quedó confirmada para ")
+    ctx.crm.post_handoff.assert_not_awaited()

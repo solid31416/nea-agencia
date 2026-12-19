@@ -20,6 +20,8 @@ from app.tools import (
     ToolRuntime,
     _etiqueta_real,
     _nombrados,
+    citas_que_acepto,
+    pide_para_varias,
     profesionales_del_contexto,
     tool_schemas,
 )
@@ -470,3 +472,106 @@ async def test_si_hablan_de_otro_dia_no_se_cambia_al_de_su_cita(escena):
     antes = len(red.vistas)
     rt._respuesta = "Va, a las 4"
     assert await rt.horarios_para_mover() is None and len(red.vistas) == antes
+
+
+# — Tres personas, y que nunca falte una sin decirlo (dic 2026) —
+
+LAS_TRES = {"ultimo_de_nea": "Hay lugar para los tres. ¿Te aparto las tres citas?", "respuesta": "Sí, aparta las tres"}
+
+
+async def test_aparta_las_tres_en_el_mismo_turno(escena):
+    runtime, red = escena
+    rt = runtime(**LAS_TRES)
+    await rt.execute("propose_slots", {})
+    r = await rt.execute("book_session", _cita(profesional="Toño"))
+    assert "quedan: pichibarber, tikobarber" in r["si_pidio_para_otra_persona"]
+    assert (await rt.execute("book_session", _cita(profesional="pichibarber", para_quien="papá")))["ok"]
+    assert rt.faltan_por_apartar == 1 and "⚠️ Me faltó una por apartar." in rt.finalize_reply("x")
+    assert (await rt.execute("book_session", _cita(profesional="tikobarber", para_quien="hermano")))["ok"]
+    assert rt.faltan_por_apartar == 0 and "⚠️" not in rt.finalize_reply("x")
+    assert len(red.de("/api/bot/bookings")) == 3
+
+
+@pytest.mark.parametrize(
+    "nea,lead,cuantas",
+    [
+        ("¿Te aparto las dos citas así?", "Sí", 2),
+        ("¿Te las aparto así?", "Sí, aparta las dos", 2),
+        ("¿Te aparto las tres citas?", "Solo la mía", 0),
+        ("Los dos están libres a las 3. ¿Con quién te aparto?", "Con Toño", 0),
+        ("¿A qué hora?", "Apártame a las dos", 0),
+        ("¿A qué hora?", "Agéndame a las 3", 0),
+        ("⚠️ Me faltaron 2 por apartar. ¿Para quién es y a qué hora te reviso?", "Para mi hermano a las 4", 0),
+        (None, None, 0),
+    ],
+)
+def test_cuantas_citas_acepto(nea, lead, cuantas):
+    assert citas_que_acepto(nea, lead) == cuantas
+
+
+@pytest.mark.parametrize(
+    "texto,varias",
+    [
+        ("Quiero cita para mí a las 11 y para mi hijo a las 11:30, los dos con Toño", True),
+        ("Somos tres, mi papá, mi hermano y yo", True),
+        ("Quiero dos cortes el lunes", True),
+        ("mi esposo y yo queremos corte", True),
+        ("Quiero un corte el lunes a las 3 con Toño", False),
+        ("Un corte para mi hijo el lunes", False),
+        ("Una cita para mí, y de preferencia para el lunes", False),
+        ("Apártame a las dos", False),
+        ("Mi hijo se llama Mario", False),
+    ],
+)
+def test_pide_para_varias(texto, varias):
+    assert pide_para_varias(texto) is varias
+
+
+async def test_si_pide_varias_de_una_vez_no_aparta_solo_la_primera(escena):
+    runtime, red = escena
+    pide = "Quiero cita el martes para mí a las 10 y para mi hijo a las 11"
+    rt = runtime(dijo=pide)
+    await rt.execute("propose_slots", {})
+    r = await rt.execute("book_session", _cita(profesional="Toño"))
+    assert r["error"] == "confirma_todas_antes" and red.de("/api/bot/bookings") == []
+    # Ya se le preguntó y lo repite al aceptar: se apartan.
+    rt = runtime(dijo=pide, respuesta=pide, ultimo_de_nea="¿Te aparto las dos citas?")
+    await rt.execute("propose_slots", {})
+    assert (await rt.execute("book_session", _cita(profesional="Toño")))["ok"]
+
+
+# — La hora que aceptó, no la de al lado (dic 2026) —
+
+
+@pytest.mark.parametrize("accion", ["book_session", "reschedule_session"])
+@pytest.mark.parametrize(
+    "nea,lead,pasa",
+    [
+        ("¿Te aparto el martes a las 11:00 am?", "Sí, apártala", False),
+        ("¿Te aparto las tres citas a las 11?", "Sí, aparta las tres", False),
+        ("¿Te aparto a las 11?", "Mejor a las 10", True),
+        ("¿Te aparto a las 11?", "Sí, salgo a las 2", False),
+        ("¿Te aparto a las 9 y media?", "Sí", False),
+        ("¿Te aparto a las 10:00 am?", "Sí", True),
+        ("Tu cita es a las 11. ¿Te la paso a las 10?", "Sí", True),
+        ("Cerramos a las 8. ¿Te aparto la primera?", "Sí", True),
+        ("¿Te aparto la primera?", "Sí", True),
+        (None, None, True),
+    ],
+)
+async def test_no_aparta_una_hora_que_nadie_nombro(escena, accion, nea, lead, pasa):
+    runtime, red = escena
+    await runtime().execute("propose_slots", {})
+    rt = runtime(ultimo_de_nea=nea, respuesta=lead)
+    r = await rt.execute(accion, _cita(profesional="Toño"))
+    assert r["ok"] is pasa, r
+    if not pasa:
+        assert r["error"] == "no_es_la_hora_que_acepto" and r["slots"] == []
+        assert red.de("/api/bot/bookings") == []
+
+
+async def test_diez_y_media_no_son_las_10(escena):
+    runtime, _ = escena
+    await runtime().execute("propose_slots", {})
+    r = await runtime(dijo="Quiero el martes a las 10 y media").execute("book_session", _cita(profesional="Toño"))
+    assert r["ok"] is True  # 10:30 no se ofreció: lo decide el modelo, no el candado

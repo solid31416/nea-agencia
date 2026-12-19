@@ -595,6 +595,7 @@ async def _responder(
         fuentes=fuentes_del_contexto(context),
         citas=citas_del_contexto(context),
         puede_cancelar=cancelar,
+        dijo=_lo_que_dijo(recientes, contesta),
         **contesta,
     )
     # Barbería — si basta con los datos de su cita, o con los horarios de un día,
@@ -630,7 +631,7 @@ async def _responder(
     try:
         final_text = texto_fijo or await _tool_loop(ctx, messages, runtime)
     except LlmExhausted as exc:
-        if runtime.texto_cancelacion() is None:
+        if runtime.texto_cancelacion() is None and not _ya_aparto(runtime):
             logger.error(
                 "turno %s: LLM agotó reintentos (%s) — silencio + handoff error",
                 identity,
@@ -685,8 +686,10 @@ async def _responder(
         try:
             final_text = await _tool_loop(ctx, messages, runtime)
         except LlmExhausted:
-            if runtime.texto_cancelacion() is None and (
-                not (cita_mal and runtime.citas) or runtime.booked
+            if (
+                runtime.texto_cancelacion() is None
+                and not _ya_aparto(runtime)
+                and (not (cita_mal and runtime.citas) or runtime.booked)
             ):
                 logger.error("turno %s: el modelo se cayó al corregir — silencio + handoff error", crm_conv_id)
                 await _safe_handoff(ctx, crm_conv_id, "error", turno)
@@ -789,6 +792,12 @@ async def _responder(
     # el formato que el lead ve roto (app/formato.py).
     sent = False
     preguntar_frecuencia = False
+    if _ya_aparto(runtime) and not (final_text and final_text.strip()):
+        # Barbería — apartó o movió y el modelo se quedó sin palabras (rondas
+        # agotadas, proveedor caído). El lead tiene que saber de su cita: la
+        # confirmación es fija y no necesita al modelo.
+        logger.warning("turno %s: apartó y no escribió nada — sale la confirmación", crm_conv_id)
+        final_text = "Listo."
     if final_text and final_text.strip():
         final_text, preguntar_frecuencia = _con_pregunta_de_frecuencia(
             runtime.finalize_reply(final_text.strip()), runtime, context
@@ -1166,6 +1175,14 @@ async def _horarios_del_dia(
     return texto
 
 
+def _ya_aparto(runtime: Any) -> bool:
+    """Barbería — en este turno quedó apartada o movida una cita."""
+    return bool(
+        getattr(runtime, "booking_confirmation", None)
+        or getattr(runtime, "reschedule_confirmation", None)
+    )
+
+
 def _con_pregunta_de_frecuencia(
     texto: str, runtime: Any, context: dict[str, Any] | None
 ) -> tuple[str, bool]:
@@ -1178,6 +1195,7 @@ def _con_pregunta_de_frecuencia(
     if (
         getattr(runtime, "booking_confirmation", None) is None
         or getattr(runtime, "handoff_reason", None) is not None
+        or getattr(runtime, "faltan_por_apartar", 0)  # una pregunta a la vez
         or not hay_que_preguntar(((context or {}).get("contact") or {}).get("ficha"))
     ):
         return texto, False
