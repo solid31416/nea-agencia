@@ -172,6 +172,11 @@ def _horas(oracion: str) -> list[set[int]]:
     return out
 
 
+def horas_dichas(texto: str | None) -> list[set[int]]:
+    """Las horas que nombra un mensaje del lead («a las 4» puede ser 4 o 16)."""
+    return _horas(_plano(texto or "").replace("manana", "mañana"))
+
+
 def _dia_mal(oracion: str, dias: list[date], hoy: date) -> bool:
     """¿Nombra un día que no es el de ninguna de esas citas?"""
     for numero, mes in _FECHA.findall(oracion):

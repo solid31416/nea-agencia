@@ -7,6 +7,7 @@ cliente es el de verdad y se mira lo que viaja por la red.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -370,3 +371,102 @@ def test_demo_1_no_se_confunde_con_demo_10():
     assert [p["id"] for p in _nombrados("¿te aparto con Demo 10?", demos)] == ["10"]
     assert [p["id"] for p in _nombrados("*Demo 1*, ¿va?", demos)] == ["1"]
     assert _nombrados("la demo está lista", demos) == []
+
+
+# — Dos citas en el mismo mensaje, y mover la que ya tiene (dic 2026) —
+
+CONFIRMADA = (
+    "Listo, tu cita quedó confirmada para martes, 1 de diciembre, 10:00 con Toño barber. 🎉"
+    "\n\nUna pregunta rápida: ¿cada cuánto te cortas el cabello?"
+)
+
+
+async def test_aparta_las_dos_en_el_mismo_turno(escena):
+    runtime, red = escena
+    rt = runtime(
+        ultimo_de_nea="¿Te aparto a ti con Toño y a tu hijo con pichibarber?",
+        respuesta="Sí, aparta las dos",
+    )
+    r = await rt.execute("propose_slots", {})
+    assert "reparte tú" in r["si_son_varias_personas"]
+    r = await rt.execute("book_session", _cita(profesional="Toño"))
+    assert r["ok"] and "para_quien" in r["si_pidio_para_otra_persona"]
+    # Con el mismo a la misma hora, no: una persona no atiende a dos.
+    r = await rt.execute("book_session", _cita(profesional="Toño", para_quien="hijo"))
+    assert r["error"] == "ya_ocupado_por_la_otra"
+    r = await rt.execute("book_session", _cita(profesional="pichibarber", para_quien="hijo"))
+    assert r["ok"] and red.cuerpo()["agendaId"] == "brb_pichi"
+    assert len(red.de("/api/bot/bookings")) == 2 and len(red.de("/api/bot/availability")) == 1
+    texto = rt.finalize_reply("x")
+    assert texto.startswith("Listo, tu cita quedó confirmada para ") and "con Toño barber" in texto
+    assert "\n\nY la de hijo quedó confirmada para " in texto and "con pichibarber. 🎉" in texto
+
+
+@pytest.mark.parametrize(
+    "nea,lead",
+    [
+        (CONFIRMADA, "Mi hijo se llama Mario"),
+        ("¿Te aparto a las 10 con Toño?", "Sí, con el que pueda"),
+        ("¿Te aparto a las 10 con Toño?", "Sí, con quien sea"),
+        ("¿Te aparto a las 10 con Toño?", "Sí, me da igual con quién"),
+    ],
+)
+async def test_el_candado_no_confunde_una_confirmacion_ni_un_me_da_igual(escena, nea, lead):
+    runtime, red = escena
+    rt = runtime(ultimo_de_nea=nea, respuesta=lead)
+    await rt.execute("propose_slots", {})
+    r = await rt.execute("book_session", _cita(profesional="pichibarber", para_quien="hijo"))
+    assert r["ok"] is True and red.cuerpo()["agendaId"] == "brb_pichi"
+
+
+def _con_cita(runtime, lead: str, **extra: Any) -> ToolRuntime:
+    cita = {
+        "label": "martes, 1 de diciembre, 2:30 pm con Toño barber",
+        "inicio": datetime(2026, 12, 1, 20, 30, tzinfo=timezone.utc),
+        "para_quien": None,
+    }
+    return runtime(citas=[cita], ultimo_de_nea=CONFIRMADA, respuesta=lead, **extra)
+
+
+async def test_otra_hora_para_su_cita_se_consulta_antes_de_contestar(escena, monkeypatch):
+    runtime, red = escena
+    _agenda_con_tono_ocupado_a_las_3(red, monkeypatch)
+    r = await _con_cita(runtime, "Oye, mejor cámbiamela a las 3").horarios_para_mover()
+    primera = red.de("/api/bot/availability")[0].url.params
+    assert primera["date"] == "2026-12-01" and primera["agendaId"] == "brb_tono"
+    assert r["ocupado_pero_con_otro"][0]["label"].endswith("3:00 pm con pichibarber")
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "Mejor el jueves a las 4",  # dijo otro día
+        "Gracias",
+        "Entonces a las 2:30, ¿verdad?",  # la que ya tiene
+    ],
+)
+async def test_si_no_pide_otra_hora_de_ese_dia_no_consulta(escena, lead):
+    runtime, red = escena
+    assert await _con_cita(runtime, lead).horarios_para_mover() is None
+    assert red.de("/api/bot/availability") == []
+
+
+async def test_sin_fecha_se_consulta_el_dia_de_su_cita_y_no_hoy(escena, monkeypatch):
+    runtime, red = escena
+    _agenda_con_tono_ocupado_a_las_3(red, monkeypatch)
+    rt = _con_cita(runtime, "Sí, a las 3 con el que pueda")
+    r = await rt.execute("propose_slots", {"profesional": "Toño"})
+    assert r["fecha"] == "2026-12-01"
+    # Ya está ofrecida: no se vuelve a consultar ni se pisa la oferta.
+    assert await rt.horarios_para_mover() is None
+
+
+async def test_si_hablan_de_otro_dia_no_se_cambia_al_de_su_cita(escena):
+    runtime, red = escena
+    rt = _con_cita(runtime, "Va, a las 4")
+    rt.citas[0]["inicio"] = datetime(2026, 12, 3, 20, 30, tzinfo=timezone.utc)
+    rt._respuesta = "dame opciones"
+    await rt.execute("propose_slots", {})  # ofrece el martes 1
+    antes = len(red.vistas)
+    rt._respuesta = "Va, a las 4"
+    assert await rt.horarios_para_mover() is None and len(red.vistas) == antes

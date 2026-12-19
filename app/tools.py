@@ -25,7 +25,7 @@ from app.cancelacion import (
     texto_pregunta,
     ya_se_pregunto,
 )
-from app.citas import citas_del_crm, citas_para_llm
+from app.citas import citas_del_crm, citas_para_llm, horas_dichas
 from app.crm import (
     AgendaUnavailable,
     CrmConflict,
@@ -726,8 +726,23 @@ def _nota_de_libres(slots: list[dict[str, Any]]) -> dict[str, str]:
             "`tambien_libres`. Si el lead quiere a uno de ellos, SÍ tiene lugar a "
             "esa hora: no hace falta volver a consultar. Al reservar manda en "
             "`profesional` a quien aceptó."
-        )
+        ),
+        "si_son_varias_personas": (
+            "si pidió cita para VARIAS personas a la misma hora, reparte tú: uno distinto "
+            "para cada quien, y pregúntale una sola vez si apartas las dos («¿Te aparto a ti "
+            "con Ana y a tu hijo con Luis, los dos a las 3?»). No le preguntes quién va con "
+            "quién ni cómo se llama la otra persona. Si acepta, llama book_session una vez "
+            "por persona en ese mismo turno"
+        ),
     }
+
+
+_YA_QUEDO = re.compile(r"\b(?:quedo|quedaron|esta|sigue) (?:confirmada|confirmadas|cambiada|cancelada|en pie)\b")
+_CON_QUIEN_SEA = re.compile(
+    r"\b(?:el|la|quien|cualquiera) que (?:pueda|puede|este|esta|tenga|tengas|sea|quieras)\b"
+    r"|\bcon (?:quien|cualquiera|otro|otra|el otro|la otra)\b|\bquien sea\b|\bcualquiera\b"
+    r"|\b(?:me )?da (?:igual|lo mismo)\b"
+)
 
 
 def _con_quien_acepto(
@@ -739,8 +754,13 @@ def _con_quien_acepto(
     dijo que sí y el modelo apartó con Demo 3, que era el de la etiqueta. Solo
     cuenta cuando la pregunta (o, si no nombra a nadie, el mensaje entero)
     nombra a UNO y el lead no nombró a otro al contestar.
+
+    Una confirmación no es una pregunta: «Tu cita quedó confirmada… con Demo 3»
+    bloqueaba la del hijo con Demo 2. Y «con el que pueda» no es aceptar a uno.
     """
     if not pregunta or not respuesta or _nombrados(respuesta, profesionales):
+        return None
+    if _YA_QUEDO.search(_sin_acentos(pregunta)) or _CON_QUIEN_SEA.search(_sin_acentos(respuesta)):
         return None
     ultima = pregunta.rpartition("¿")[2] if "¿" in pregunta else ""
     nombrados = _nombrados(ultima, profesionales) or _nombrados(pregunta, profesionales)
@@ -863,6 +883,11 @@ class ToolRuntime:
         self.handoff_reason: str | None = None  # se ejecuta DESPUÉS de la despedida
         self.booked = False
         self.booking_confirmation: dict[str, Any] | None = None
+        # Barbería — «aparta las dos»: lo que ya se apartó en este turno, sus
+        # etiquetas después de la primera, y la oferta de la que salieron.
+        self._apartadas: list[dict[str, Any]] = []
+        self.otras_confirmadas: list[dict[str, Any]] = []
+        self._oferta_del_turno: list[OfferedSlot] = []
         self.reschedule_confirmation: dict[str, Any] | None = None
         self.routed_out = False
         self.proposed = False
@@ -949,7 +974,10 @@ class ToolRuntime:
                 "profesionales": [{"id": p["id"], "nombre": p["name"]} for p in self.profesionales],
             }
         fecha_ignorada: str | None = None
-        if (
+        if fecha is None:
+            # Barbería — «cámbiamela a las 4»: es el día de SU cita, no hoy.
+            fecha = await self._dia_de_su_cita()
+        elif (
             fecha
             and self._conversacion_reciente is not None
             and not nombra_un_dia(self._conversacion_reciente)
@@ -1012,6 +1040,46 @@ class ToolRuntime:
                 "por hoy si hay. " + resultado["instrucciones"]
             )
         return resultado
+
+    async def _dia_de_su_cita(self) -> str | None:
+        """El día de su única cita, si pide otra hora y no dijo de qué día; o None."""
+        if not self.citas or len(self.citas) != 1 or not self._respuesta:
+            return None
+        if nombra_un_dia(self._respuesta) or not horas_dichas(self._respuesta):
+            return None
+        dia = self.citas[0]["inicio"].astimezone(self._tz).date()
+        ofrecidos = await self._ctx.store.get_offered_slots(self._conv.id)
+        if any(s.start_utc.astimezone(self._tz).date() != dia for s in ofrecidos):
+            return None  # se está hablando de otro día
+        return dia.isoformat()
+
+    async def horarios_para_mover(self) -> dict[str, Any] | None:
+        """Barbería — pide otra hora para su cita: la agenda de ese día, antes de contestar.
+
+        En la prueba de dic 2026, a «mejor cámbiamela a las 4» el modelo contestó
+        «Demo 2 está libre» sin consultar, y estaba ocupado. None si no aplica.
+        """
+        if not self._ctx.agenda_enabled:
+            return None
+        fecha = await self._dia_de_su_cita()
+        if fecha is None or not self.citas:
+            return None
+        dichas = horas_dichas(self._respuesta)
+        for s in await self._ctx.store.get_offered_slots(self._conv.id):
+            local = s.start_utc.astimezone(self._tz)
+            if any(local.hour * 60 + local.minute in h for h in dichas):
+                return None  # esa hora ya se la ofreció la agenda
+        inicio = self.citas[0]["inicio"].astimezone(self._tz)
+        suya = inicio.hour * 60 + inicio.minute
+        if all(suya in h for h in dichas):
+            return None  # solo repite la hora que ya tiene
+        # Si no nombró a nadie, primero con quien ya la tiene.
+        quien = _nombrados(self._respuesta or "", self.profesionales) or _nombrados(
+            self.citas[0]["label"], self.profesionales
+        )
+        args = {"fecha": fecha, **({"profesional": quien[0]["id"]} if len(quien) == 1 else {})}
+        resultado = await self.execute("propose_slots", args)
+        return resultado if resultado.get("ok") else None
 
     async def _con_otro_ese_dia(
         self,
@@ -1223,6 +1291,8 @@ class ToolRuntime:
         """
         wanted = _parse_utc(str(args.get("start_utc") or ""))
         offered = await self._ctx.store.get_offered_slots(self._conv.id)
+        if not offered and accion == "book_session":
+            offered = self._oferta_del_turno
         if wanted is None:
             return None, {
                 "ok": False,
@@ -1260,7 +1330,7 @@ class ToolRuntime:
         return chosen, None
 
     def _con_quien(
-        self, args: dict[str, Any], chosen: OfferedSlot
+        self, args: dict[str, Any], chosen: OfferedSlot, accion: str = "book_session"
     ) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
         """Con quién queda la cita, o el error listo para devolverle al LLM.
 
@@ -1273,8 +1343,29 @@ class ToolRuntime:
             return None, None
         profesional = resolver_profesional(args.get("profesional"), self.profesionales)
         if profesional is not None:
-            aceptado = _con_quien_acepto(
-                self._ultimo_de_nea, self._respuesta, self.profesionales
+            repetido = next(
+                (
+                    a
+                    for a in self._apartadas
+                    if a["profesional"] == profesional["id"] and a["inicio"] == chosen.start_utc
+                ),
+                None,
+            )
+            if accion == "book_session" and repetido:
+                return None, {
+                    "ok": False,
+                    "error": "ya_ocupado_por_la_otra",
+                    "detalle": (
+                        f"la cita NO se guardó: {profesional['name']} ya quedó a esa hora con "
+                        "la otra persona. Vuelve a llamar con otro que esté libre a esa hora"
+                    ),
+                }
+            # Con una ya apartada en este turno («aparta las dos»), lo que
+            # aceptó no es un solo profesional.
+            aceptado = (
+                None
+                if self._apartadas
+                else _con_quien_acepto(self._ultimo_de_nea, self._respuesta, self.profesionales)
             )
             if aceptado is not None and aceptado["id"] != profesional["id"]:
                 logger.warning(
@@ -1457,7 +1548,7 @@ class ToolRuntime:
         chosen, error = await self._resolve_offered(args, "book_session")
         if error is not None or chosen is None:
             return error or {"ok": False, "error": "slot_no_ofrecido"}
-        profesional, error = self._con_quien(args, chosen)
+        profesional, error = self._con_quien(args, chosen, "book_session")
         if error is not None:
             return error
         agenda = {"agenda_id": profesional["id"]} if profesional else {}
@@ -1490,16 +1581,27 @@ class ToolRuntime:
             if conflicto is None:
                 raise
             return conflicto
+        if len(self.profesionales) > 1:
+            self._oferta_del_turno = (
+                await self._ctx.store.get_offered_slots(self._conv.id) or self._oferta_del_turno
+            )
         await self._ctx.store.clear_offered_slots(self._conv.id)
         self.booked = True
         meeting_url, link_pending = _meeting(result)
         label = _etiqueta_real(chosen.label, result.get("label"), self.profesionales)
-        self.booking_confirmation = {
-            "label": label or result.get("label"),
-            "meeting_url": meeting_url,
-            "link_pending": link_pending,
-            "reminder_consent": bool(result.get("reminderConsent", False)),
-        }
+        if self.booking_confirmation is None:
+            self.booking_confirmation = {
+                "label": label or result.get("label"),
+                "meeting_url": meeting_url,
+                "link_pending": link_pending,
+                "reminder_consent": bool(result.get("reminderConsent", False)),
+            }
+        else:
+            self.otras_confirmadas.append(
+                {"label": label or result.get("label"), "para_quien": para_quien.get("para_quien")}
+            )
+        if profesional:
+            self._apartadas.append({"profesional": profesional["id"], "inicio": chosen.start_utc})
         try:
             await self._ctx.crm.put_ficha(
                 self._crm_conv_id, {"calificado": True, "resultado": "agendo"}
@@ -1514,6 +1616,7 @@ class ToolRuntime:
             "meeting_url": meeting_url,
             "enlace_pendiente": link_pending,
             "recordatorios_activados": bool(result.get("reminderConsent", False)),
+            **self._falta_la_otra(),
             "instrucciones": (
                 "confirma el día COMPLETO y la hora tal cual dice label, "
                 "comparte meeting_url si viene y menciona lo que el negocio "
@@ -1521,6 +1624,19 @@ class ToolRuntime:
                 "cita SÍ quedó: di que el enlace le llega por aquí en un "
                 "momento, no prometas uno que no tienes"
             ),
+        }
+
+    def _falta_la_otra(self) -> dict[str, str]:
+        if not self._apartadas:
+            return {}
+        return {
+            "si_pidio_para_otra_persona": (
+                "si en la conversación pidió cita para VARIAS personas y aceptó, aparta "
+                "AHORA la que falta: llama otra vez book_session, con `para_quien` (basta "
+                "«hijo»: no esperes su nombre) y, si es a la misma hora, con OTRO "
+                "`profesional` libre. No vuelvas a consultar horarios. Si solo pidió una, ya "
+                "terminaste"
+            )
         }
 
     def finalize_reply(self, text: str) -> str:
@@ -1571,6 +1687,9 @@ class ToolRuntime:
             return text
         label = data.get("label") or "el horario acordado"
         parts = [f"Listo, tu cita quedó confirmada para {label}. 🎉"]
+        for otra in self.otras_confirmadas:
+            cual = f"de {otra['para_quien']}" if otra["para_quien"] else "otra"
+            parts.append(f"Y la {cual} quedó confirmada para {otra['label']}. 🎉")
         if data.get("meeting_url"):
             parts.append(f"Enlace de la reunión: {data['meeting_url']}")
         elif data.get("link_pending"):
@@ -1586,7 +1705,7 @@ class ToolRuntime:
         chosen, error = await self._resolve_offered(args, "reschedule_session")
         if error is not None or chosen is None:
             return error or {"ok": False, "error": "slot_no_ofrecido"}
-        profesional, error = self._con_quien(args, chosen)
+        profesional, error = self._con_quien(args, chosen, "reschedule_session")
         if error is not None:
             return error
         agenda = {"agenda_id": profesional["id"]} if profesional else {}

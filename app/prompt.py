@@ -476,7 +476,9 @@ def _lineas_varias_citas(booking: dict) -> list[str]:
         "confirma que sigue en pie, con su día, hora y profesional tal cual: NO "
         "llames book_session. Otra cita SOLO si la pide con claridad para otra "
         "persona: primero ofrécele horarios y, cuando elija, book_session con "
-        "`para_quien`. Si quiere otra para la misma persona, handoff."
+        "`para_quien`. Si quiere otra para la misma persona, handoff. Si solo te dice "
+        "cómo se llama la persona de una cita que ya está aquí («mi hijo se llama "
+        "Mario»), es ESA misma cita: agradécele, no apartes otra."
     )
     return lineas
 

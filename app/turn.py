@@ -610,6 +610,23 @@ async def _responder(
                 ctx, context, profile, runtime, inbound, recientes, contesta
             )
     texto_fijo = directo or guardada
+    if texto_fijo is None:
+        # Barbería — «mejor cámbiamela a las 4»: la agenda de ese día va por
+        # delante, para que no conteste de memoria.
+        agenda_del_dia = await runtime.horarios_para_mover()
+        if agenda_del_dia is not None:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "El lead ya tiene una cita y nombró otra hora. Acabo de consultar la "
+                        "agenda del día de su cita; contesta con ESTO y no digas que alguien "
+                        "está libre u ocupado si aquí no lo dice. Al moverla usa "
+                        "reschedule_session con el start_utc de aquí, sin volver a consultar:\n"
+                        + json.dumps(agenda_del_dia, ensure_ascii=False)
+                    ),
+                }
+            )
     try:
         final_text = texto_fijo or await _tool_loop(ctx, messages, runtime)
     except LlmExhausted as exc:
