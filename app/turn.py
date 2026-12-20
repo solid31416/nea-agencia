@@ -75,6 +75,7 @@ from app.tools import (
     cuantas_pidio,
     etapas_siguientes,
     profesionales_del_contexto,
+    sin_ya_te_dije,
     fuentes_del_contexto,
     con_consultar_fuente,
     solo_encendidas,
@@ -634,6 +635,8 @@ async def _responder(
                     ),
                 }
             )
+        if (nota := runtime.nota_de_otro_a_esa_hora()) is not None:
+            messages.append({"role": "system", "content": nota})
     try:
         final_text = texto_fijo or await _tool_loop(ctx, messages, runtime)
     except LlmExhausted as exc:
@@ -772,6 +775,8 @@ async def _responder(
     ):
         ofrecidos = await ctx.store.get_offered_slots(conv.id)
         final_text = _con_la_agenda(final_text, runtime, tz, bool(ofrecidos))
+    if final_text and texto_fijo is None:
+        final_text = sin_ya_te_dije(final_text)
     if (
         final_text
         and (aviso := runtime.aviso_si_insiste())

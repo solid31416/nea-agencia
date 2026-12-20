@@ -772,3 +772,40 @@ async def test_un_grupo_no_se_pasa_al_equipo_sin_ver_la_agenda(escena):
     for dijo, pidio in ((grupo + ", quiero hablar con una persona", 4), ("Tengo una queja", 0)):
         rt = runtime(dijo=dijo, pidio=pidio)
         assert (await rt.execute("handoff", {}))["ok"] and rt.handoff_reason
+
+
+@pytest.mark.parametrize(
+    "lead,aplica",
+    [
+        ("¿Y a esa misma hora con otro barbero?", True),
+        ("a esa hora no hay alguien más?", True),
+        ("¿A las 4 puede otro barbero?", True),
+        ("¿Y con otro barbero?", False),  # no dijo que a esa hora
+        ("¿A las 4 o a las 5 con otro barbero?", False),
+        ("Sí, a esa hora está bien", False),
+        ("¿A esa hora con otro barbero para mí y para mi hijo?", False),
+        (None, False),
+    ],
+)
+async def test_si_pregunta_por_otro_a_esa_hora_se_le_ofrece_solo_esa(escena, lead, aplica):
+    runtime, _ = escena
+    nota = runtime(respuesta=lead, dijo=lead).nota_de_otro_a_esa_hora()
+    assert (nota is not None) is aplica
+    if nota:
+        assert "UNA sola opción" in nota
+
+
+@pytest.mark.parametrize(
+    "texto,queda",
+    [
+        ("¡Esa ya te la dije! 😊 A las 4:00 pm puede Demo 3. ¿Te la aparto?", "A las 4:00 pm puede Demo 3. ¿Te la aparto?"),
+        ("Como ya te dije. Cerramos a las 8.", "Cerramos a las 8."),
+        ("Ya te lo había dicho, abrimos a las 10.", "Ya te lo había dicho, abrimos a las 10."),
+        ("¡Ya te la aparté! Te esperamos.", "¡Ya te la aparté! Te esperamos."),
+        ("¡Ya te dije!", "¡Ya te dije!"),
+    ],
+)
+def test_no_le_reclama_que_ya_se_lo_dijo(texto, queda):
+    from app.tools import sin_ya_te_dije
+
+    assert sin_ya_te_dije(texto) == queda

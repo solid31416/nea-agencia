@@ -888,6 +888,34 @@ def _con_quien_acepto(
     return nombrados[0] if len(nombrados) == 1 else None
 
 
+_CON_OTRO = re.compile(
+    r"\b(?:con )?(?:otr[oa] (?:barber[oa]|persona|profesional)|algun otro|alguna otra|alguien mas|"
+    r"algui?en que (?:pueda|este)|quien mas)\b|\bcon otr[oa]\b"
+)
+_ESA_HORA = re.compile(r"\b(?:a|en) (?:esa|la) (?:misma )?hora\b|\bmisma hora\b")
+
+
+def pregunta_por_otro_a_esa_hora(respuesta: str | None) -> bool:
+    """Barbería — «¿y a esa misma hora con otro barbero?»."""
+    plano = _sin_acentos(respuesta or "")
+    if not _CON_OTRO.search(plano) or len(_horas_nombradas(respuesta)) > 1:
+        return False
+    return bool(_ESA_HORA.search(plano) or _horas_nombradas(respuesta))
+
+
+_YA_TE_DIJE = re.compile(
+    r"[¡!]?(?:(?:es[ao]s?|como)\s+)?ya\s+te\s+(?:l[aoe]s?\s+)?"
+    r"(?:dije|hab[ií]a\s+dicho|coment[eé]|mencion[eé])\b[^.!?¿¡:,\n]{0,25}[.!]+[^\w¿¡\n]*",
+    re.IGNORECASE,
+)
+
+
+def sin_ya_te_dije(texto: str) -> str:
+    """«¡Esa ya te la dije! 😊 A las 4 puede…» → «A las 4 puede…». Suena a regaño."""
+    quitado = _YA_TE_DIJE.sub("", texto, count=1).strip()
+    return quitado or texto
+
+
 def _nombrados(texto: str, profesionales: list[dict[str, str]]) -> list[dict[str, str]]:
     """Los profesionales que nombra el texto: completo, o el primer nombre si es único."""
     plano = _sin_acentos(texto)
@@ -1183,6 +1211,29 @@ class ToolRuntime:
         if any(s.start_utc.astimezone(self._tz).date() != dia for s in ofrecidos):
             return None  # se está hablando de otro día
         return dia.isoformat()
+
+    def nota_de_otro_a_esa_hora(self) -> str | None:
+        """Barbería — preguntó por UNA hora con alguien más: se le ofrece solo esa.
+
+        Dic 2026: Nea contestó «Demo 3 a las 4, ¿o Demo 1 a las 3:30 o 4:30?»,
+        el lead dijo «sí, apártala» y no se supo cuál. None si no aplica.
+        """
+        if (
+            not self._ctx.agenda_enabled
+            or len(self.profesionales) < 2
+            or self._son_varias()
+            or not pregunta_por_otro_a_esa_hora(self._respuesta)
+        ):
+            return None
+        return (
+            "[SISTEMA] El lead pregunta si ALGUIEN MÁS puede a la hora de la que vienen hablando. "
+            "Si no tienes a la vista quién está libre a esa hora, consúltalo con propose_slots. Si "
+            "alguien puede, ofrécele UNA sola opción: el día, esa misma hora y UN nombre, y "
+            "pregúntale si se la apartas («Sí, a las 4:00 pm puede Luis. ¿Te la aparto con él?»). "
+            "No menciones otras horas ni a quien está ocupado: así un «sí» basta. Si nadie puede a "
+            "esa hora, díselo y ofrécele lo más cercano. Contesta con gusto aunque ya se lo "
+            "hubieras ofrecido; no le digas que ya se lo dijiste."
+        )
 
     async def horarios_para_mover(self) -> dict[str, Any] | None:
         """Barbería — pide otra hora para su cita: la agenda de ese día, antes de contestar.
