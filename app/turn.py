@@ -72,6 +72,7 @@ from app.tools import (
     ToolRuntime,
     con_cancelar,
     con_mover_etapa,
+    cuantas_pidio,
     etapas_siguientes,
     profesionales_del_contexto,
     fuentes_del_contexto,
@@ -83,6 +84,8 @@ from app.tools import (
 logger = logging.getLogger("nea.turn")
 
 MAX_TOOL_ROUNDS = 5
+# Barbería — «somos cuatro» puede necesitar más para no dejar a nadie sin cita.
+RONDAS_SI_FALTAN = 3
 # Mensajes que se traen, como mínimo, para contar el hilo del lead (el LLM ve
 # menos). Si STALL_MAX_TURNS pide contar más de lo que cabe (un mensaje del
 # lead por cada dos), se traen más; con los valores por defecto, 40 como siempre.
@@ -596,6 +599,9 @@ async def _responder(
         citas=citas_del_contexto(context),
         puede_cancelar=cancelar,
         dijo=_lo_que_dijo(recientes, contesta),
+        pidio=cuantas_pidio(
+            [(m.role, m.content) for m in recientes if m.created_at >= utcnow() - timedelta(days=1)]
+        ),
         **contesta,
     )
     # Barbería — si basta con los datos de su cita, o con los horarios de un día,
@@ -766,6 +772,13 @@ async def _responder(
     ):
         ofrecidos = await ctx.store.get_offered_slots(conv.id)
         final_text = _con_la_agenda(final_text, runtime, tz, bool(ofrecidos))
+    if (
+        final_text
+        and (aviso := runtime.aviso_si_insiste())
+        # El modelo ya se lo dijo: no preguntarlo dos veces.
+        and not re.search(r"\b(?:falt|tercer|cuart|quint)\w*", final_text.casefold())
+    ):
+        final_text = f"{final_text}\n\n{aviso}"
 
     # Backstop determinista: al tercer strike el handoff SUCEDE, lo haya
     # llamado el modelo o no (la regla de negocio no depende de su humor).
@@ -1361,7 +1374,10 @@ async def _tool_loop(
     pregunta. Sin él a la vista, el modelo escribe la respuesta completa ya
     con el resultado de la herramienta, que es lo que siempre hizo bien.
     """
-    for _ in range(MAX_TOOL_ROUNDS):
+    recordado = False
+    for ronda in range(MAX_TOOL_ROUNDS + RONDAS_SI_FALTAN):
+        if ronda >= MAX_TOOL_ROUNDS and not getattr(runtime, "faltan_por_apartar", 0):
+            break
         reply = await ctx.llm.complete(
             messages,
             tools=con_consultar_fuente(
@@ -1385,6 +1401,12 @@ async def _tool_loop(
         if not reply.tool_calls:
             # Turno de puro texto. Vacío es "" (el modelo no escribió nada);
             # None queda para las rondas agotadas, que es otro fallo.
+            if not recordado and getattr(runtime, "faltan_por_apartar", 0):
+                # Barbería — aceptó cuatro y apartó tres: una oportunidad de
+                # terminar. Si no, el aviso de que falta sale en la respuesta.
+                recordado = True
+                messages.append({"role": "system", "content": runtime.pide_las_que_faltan()})
+                continue
             return reply.content or ""
         # content vacío con tool_calls es normal (turno solo-herramientas)
         messages.append(

@@ -35,7 +35,7 @@ def test_en_modo_estandar_book_session_no_pide_recordatorios():
     params = _book(tool_schemas(agenda_enabled=True))
     assert "recordatorios_aceptados" not in params["properties"]
     assert "recordatorios_aceptados" not in params["required"]
-    assert params["required"] == ["start_utc", "dia_confirmado"]
+    assert params["required"] == ["start_utc", "hora", "dia_confirmado"]
 
 
 def test_con_la_agenda_v2_el_consentimiento_sigue_siendo_obligatorio():

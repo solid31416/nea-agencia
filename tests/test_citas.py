@@ -738,3 +738,27 @@ async def test_turno_si_aparto_el_cliente_siempre_se_entera(monkeypatch, caida):
     [enviado] = await _di(ctx, "Sí, apártala")
     assert enviado.startswith("Listo, tu cita quedó confirmada para ")
     ctx.crm.post_handoff.assert_not_awaited()
+
+
+async def test_turno_si_falta_una_se_le_pide_al_modelo_que_termine(monkeypatch):
+    ctx = _turno(monkeypatch)
+    ctx.crm.create_booking = AsyncMock(return_value={"label": MARTES_10["label"], "meetingLink": None})
+    conv = await ctx.store.get_or_create_conversation(IDENTITY)
+    inicio = datetime(2026, 12, 1, 16, 0, tzinfo=timezone.utc)
+    await ctx.store.replace_offered_slots(
+        conv.id, [OfferedSlot(conversation_id=conv.id, start_utc=inicio, end_utc=None, label=MARTES_10["label"])]
+    )
+    aparta = LlmReply(
+        content=None,
+        tool_calls=[
+            ToolCall(
+                id="t",
+                name="book_session",
+                arguments={"start_utc": "2026-12-01T16:00:00Z", "dia_confirmado": "sí", "profesional": "pichibarber"},
+            )
+        ],
+    )
+    ctx.llm.replies = [aparta, LlmReply(content="Listo"), LlmReply(content="Listo")]
+    [enviado] = await _di(ctx, "Somos dos, sí, apártalas")
+    assert ctx.llm.calls[-1]["messages"][-1]["content"].startswith("[SISTEMA] El lead aceptó más citas")
+    assert len(ctx.llm.calls) == 3 and "⚠️ Me faltó una por apartar." in enviado

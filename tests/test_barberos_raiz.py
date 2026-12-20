@@ -7,7 +7,7 @@ cliente es el de verdad y se mira lo que viaja por la red.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -16,11 +16,13 @@ import pytest
 from app.crm import CrmClient
 from app.crm_brains import BrainsCrmClient
 from app.prompt import _lineas_profesionales
+from app.state import OfferedSlot
 from app.tools import (
     ToolRuntime,
     _etiqueta_real,
     _nombrados,
     citas_que_acepto,
+    cuantas_pidio,
     pide_para_varias,
     profesionales_del_contexto,
     tool_schemas,
@@ -575,3 +577,198 @@ async def test_diez_y_media_no_son_las_10(escena):
     await runtime().execute("propose_slots", {})
     r = await runtime(dijo="Quiero el martes a las 10 y media").execute("book_session", _cita(profesional="Toño"))
     assert r["ok"] is True  # 10:30 no se ofreció: lo decide el modelo, no el candado
+
+
+# — Son más personas que barberos: no falta la del propio cliente (dic 2026) —
+
+SOMOS_CUATRO = {
+    "ultimo_de_nea": "Serían tres a las 10 y el cuarto a las 10:30 con tikobarber. ¿Te los aparto así?",
+    "respuesta": "Sí, así está bien, apártalas",
+    "pidio": 4,
+}
+
+
+async def test_varias_personas_no_es_aceptar_a_un_solo_barbero(escena):
+    runtime, red = escena
+    rt = runtime(**SOMOS_CUATRO)
+    await rt.execute("propose_slots", {})
+    assert (await rt.execute("book_session", _cita(profesional="pichibarber", para_quien="papá")))["ok"]
+    # La del cliente va al final y sin decir para quién: el CRM la tomaba por repetida.
+    assert (await rt.execute("book_session", _cita(profesional="Toño")))["ok"]
+    cuerpos = [json.loads(r.content) for r in red.de("/api/bot/bookings")]
+    assert [c.get("paraQuien") for c in cuerpos] == ["papá", "cliente"]
+    assert "de cliente" not in rt.finalize_reply("x")
+    assert rt.faltan_por_apartar == 2 and "⚠️ Me faltaron 2 por apartar." in rt.finalize_reply("x")
+    assert "papá" in rt.pide_las_que_faltan() and "el cliente:" in rt.pide_las_que_faltan()
+
+
+async def test_con_una_sola_persona_el_candado_del_barbero_sigue(escena):
+    runtime, red = escena
+    rt = runtime(**{**SOMOS_CUATRO, "pidio": 0, "respuesta": "Sí, apártala"})
+    await rt.execute("propose_slots", {})
+    r = await rt.execute("book_session", _cita(profesional="Toño"))
+    assert r["error"] == "no_es_con_quien_acepto" and red.de("/api/bot/bookings") == []
+
+
+YA = ("assistant", "✅ *Tus citas quedaron confirmadas*")
+
+
+@pytest.mark.parametrize(
+    "mensajes,n",
+    [
+        ([("user", "Somos cuatro, mi papá, mis dos hermanos y yo"), ("assistant", "¿Así?"), ("user", "Sí, apártalas")], 4),
+        ([("user", "Somos 4"), ("user", "Mejor a las 12")], 4),
+        ([("user", "Somos cuatro"), ("user", "Mejor solo mi papá")], 0),
+        ([("user", "Somos tres pero solo dos se cortan")], 0),
+        ([("user", "Somos cuatro"), ("user", "Mejor para mí y para mi papá")], 0),
+        ([("user", "¿Cuánto cuestan dos cortes?"), ("user", "Quiero uno el lunes")], 0),
+        ([("user", "Somos cuatro"), YA, ("user", "Gracias")], 0),
+        ([("user", "Somos cuatro"), YA, ("user", "Sí, las cuatro")], 4),
+        ([("user", "Somos cuatro"), YA, ("user", "¿A las cuatro abren?")], 0),
+        ([("user", "Somos cuatro"), YA, ("user", "Las tres")], 0),
+        ([("user", "Quiero un corte a las cuatro")], 0),
+        ([], 0),
+    ],
+)
+def test_para_cuantas_pidio(mensajes, n):
+    assert cuantas_pidio(mensajes) == n
+
+
+async def test_si_insiste_en_que_eran_cuatro_se_le_dice_que_falta(escena):
+    runtime, _ = escena
+    tres = [{"label": DIA, "para_quien": q, "inicio": None} for q in ("papá", "hermano 1", "hermano 2")]
+    insiste = {"ultimo_de_nea": YA[1], "respuesta": "Sí, las cuatro", "pidio": 4}
+    aviso = runtime(citas=tres, **insiste).aviso_si_insiste()
+    assert aviso and "Me faltó una por apartar" in aviso
+    assert runtime(citas=[*tres, {**tres[0], "para_quien": None}], **insiste).aviso_si_insiste() is None
+    assert runtime(citas=tres, **{**insiste, "respuesta": "Gracias"}).aviso_si_insiste() is None
+
+
+async def test_si_la_hora_y_el_start_utc_no_cuadran_manda_la_hora(escena):
+    runtime, red = escena
+    rt = runtime()
+    await rt.execute("propose_slots", {})
+    [ofrecido, *_] = await rt._ctx.store.get_offered_slots(rt._conv.id)
+    otro = OfferedSlot(
+        conversation_id=rt._conv.id,
+        start_utc=ofrecido.start_utc + timedelta(minutes=30),
+        end_utc=None,
+        label=f"{DIA}, 10:30 con pichibarber",
+    )
+    await rt._ctx.store.replace_offered_slots(rt._conv.id, [ofrecido, otro])
+    mal = {**_cita(profesional="Toño"), "start_utc": otro.start_utc.isoformat()}
+    # Sin hora, o con una que no se ofreció, queda el que mandó.
+    for hora in ({}, {"hora": "7:00 pm"}, {"hora": "10:30 am"}):
+        chosen, error = await rt._resolve_offered({**mal, **hora}, "reschedule_session")
+        assert error is None and chosen.label == otro.label
+    assert (await rt.execute("book_session", {**mal, "hora": "10:00 am"}))["ok"]
+    assert json.loads(red.de("/api/bot/bookings")[0].content)["startUtc"] == INICIO_Z
+
+
+async def test_la_segunda_sin_decir_para_quien_lo_pide_y_no_se_cuenta_doble(escena):
+    runtime, red = escena
+    rt = runtime(ultimo_de_nea="¿Te aparto las dos citas a las 10?", respuesta="Sí, aparta las dos", citas=[])
+    await rt.execute("propose_slots", {})
+    assert (await rt.execute("book_session", _cita(profesional="Toño")))["ok"]
+    r = await rt.execute("book_session", _cita(profesional="pichibarber"))
+    assert r["error"] == "falta_para_quien" and len(red.de("/api/bot/bookings")) == 1
+    # Un 409 del CRM deja en `citas` la recién apartada: sigue faltando una.
+    rt.citas = [{"label": DIA, "para_quien": None, "inicio": None}]
+    assert rt.faltan_por_apartar == 1 and "⚠️ Me faltó una" in rt.finalize_reply("x")
+    assert (await rt.execute("book_session", _cita(profesional="pichibarber", para_quien="hijo")))["ok"]
+    assert rt.faltan_por_apartar == 0
+
+
+async def test_si_son_varios_y_no_dice_con_quien_nea_los_reparte(escena):
+    runtime, red = escena
+    rt = runtime(**SOMOS_CUATRO)
+    await rt.execute("propose_slots", {})
+    for quien in ("cliente", "papá", "hermano 1"):
+        assert (await rt.execute("book_session", _cita(para_quien=quien)))["ok"]
+    cuerpos = [json.loads(r.content) for r in red.de("/api/bot/bookings")]
+    # Primero el que Nea nombró en la pregunta; nunca dos con el mismo.
+    assert cuerpos[0]["agendaId"] == "brb_tiko" and len({c["agendaId"] for c in cuerpos}) == 3
+    # El cuarto ya no cabe a esa hora.
+    r = await rt.execute("book_session", _cita(para_quien="hermano 2"))
+    assert r["error"] == "falta_profesional"
+    r = await rt.execute("book_session", _cita(para_quien="hermano 2", profesional="Toño"))
+    assert r["error"] == "ya_ocupado_por_la_otra" and "ya no queda nadie" in r["detalle"]
+    assert len(red.de("/api/bot/bookings")) == 3
+
+
+async def test_una_sola_persona_sin_decir_con_quien_se_le_pregunta(escena):
+    runtime, red = escena
+    rt = runtime()
+    await rt.execute("propose_slots", {})
+    assert (await rt.execute("book_session", _cita()))["error"] == "falta_profesional"
+    assert red.de("/api/bot/bookings") == []
+
+
+@pytest.mark.parametrize(
+    "nea,pasa",
+    [(None, False), ("¡Hola! ¿En qué te ayudo?", False), ("¿Te aparto a las 10:00 con Toño?", True), ("Hay a las 10 y 11", True)],
+)
+async def test_no_aparta_un_horario_que_el_lead_no_ha_visto(escena, nea, pasa):
+    runtime, red = escena
+    rt = runtime(dijo="Quiero un corte el martes a las 10 con Toño", ultimo_de_nea=nea)
+    await rt.execute("propose_slots", {})
+    r = await rt.execute("book_session", _cita(profesional="Toño"))
+    assert r["ok"] is pasa and (pasa or r["error"] == "confirma_antes")
+    assert len(red.de("/api/bot/bookings")) == int(pasa)
+
+
+@pytest.mark.parametrize(
+    "dichos,quedan",
+    [
+        (("hermano", "mi hermano"), ["hermano", "mi hermano 2"]),
+        (("hermano 1", "hermano 2"), ["hermano 1", "hermano 2"]),
+    ],
+)
+async def test_dos_hermanos_son_dos_personas(escena, dichos, quedan):
+    runtime, red = escena
+    rt = runtime(**{**SOMOS_CUATRO, "pidio": 3})
+    await rt.execute("propose_slots", {})
+    for quien in ("cliente", *dichos):
+        assert (await rt.execute("book_session", _cita(para_quien=quien)))["ok"]
+    cuerpos = [json.loads(r.content) for r in red.de("/api/bot/bookings")]
+    assert [c["paraQuien"] for c in cuerpos] == ["cliente", *quedan]
+    # Ya están las tres: otra igual no se inventa, la para el CRM.
+    r = await rt.execute("book_session", _cita(para_quien="cliente"))
+    assert r["error"] == "falta_para_quien"
+
+
+SUYAS = [
+    {"label": f"{DIA}, 10:00 con Toño barber", "para_quien": None, "inicio": None},
+    {"label": f"{DIA}, 10:00 con tikobarber", "para_quien": "hijo", "inicio": None},
+]
+
+
+@pytest.mark.parametrize(
+    "citas,para,lead,quien",
+    [
+        (SUYAS, "mi hijo", "La de mi hijo pásala a las 12", "tikobarber"),
+        (SUYAS, "cliente", "La mía pásala a las 12", "Toño barber"),
+        (SUYAS[:1], None, "Mejor a las 12", "Toño barber"),
+        (SUYAS[:1], None, "Mejor a las 12 con pichibarber", "pichibarber"),
+        (SUYAS, "primo", "La de mi primo a las 12", None),
+        ([], None, "Mejor a las 12", None),
+    ],
+)
+async def test_al_mover_sin_decir_con_quien_se_queda_con_el_suyo(escena, citas, para, lead, quien):
+    runtime, _ = escena
+    rt = runtime(citas=citas, respuesta=lead, ultimo_de_nea="¿Te ayudo en algo más?")
+    quedo = rt._con_quien_la_tiene({"para_quien": para} if para else {})
+    assert (quedo and quedo["name"]) == quien
+
+
+async def test_un_grupo_no_se_pasa_al_equipo_sin_ver_la_agenda(escena):
+    runtime, _ = escena
+    grupo = "Somos cuatro, queremos corte el martes a las 10"
+    rt = runtime(dijo=grupo, pidio=4)
+    assert (await rt.execute("handoff", {"reason": "grupo"}))["error"] == "los_apartas_tu"
+    assert rt.handoff_reason is None
+    # Si de verdad no puede, a la segunda sí.
+    assert (await rt.execute("handoff", {"reason": "grupo"}))["ok"] and rt.handoff_reason == "grupo"
+    for dijo, pidio in ((grupo + ", quiero hablar con una persona", 4), ("Tengo una queja", 0)):
+        rt = runtime(dijo=dijo, pidio=pidio)
+        assert (await rt.execute("handoff", {}))["ok"] and rt.handoff_reason
